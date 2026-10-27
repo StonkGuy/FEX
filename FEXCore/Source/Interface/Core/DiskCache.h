@@ -254,7 +254,13 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 52;
+  // StonkGuy/FEX eac-<release>: bit 15 set, the fork's codegen revision in bits 8-14, the upstream version the
+  // fork is based on in bits 0-7. Upstream never sets bit 15, so a cache written by the fork is never taken for
+  // one written by an upstream FEX with the same number, or the reverse. Increment the revision with every fork
+  // change that alters codegen; reset it to 1 on a rebase onto a new upstream version.
+  // Revision 1 (eac-2612, on upstream 52): the eac-2611 series rebased onto FEX-2612.1 (POPF flags, IRET NT #GP,
+  // MOV to and from FS/GS in 64-bit mode, instructions longer than 15 bytes raise #GP(0), ...).
+  static constexpr uint16_t FormatVersion = 0x8000 | (1 << 8) | 52;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 
