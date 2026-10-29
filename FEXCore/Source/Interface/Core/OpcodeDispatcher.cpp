@@ -126,14 +126,11 @@ RSP
 SS
 */
 void OpDispatchBuilder::IRETOp(OpcodeArgs) {
-  // Operand Size override unsupported!
-  if ((Op->Flags & X86Tables::DecodeFlags::FLAG_OPERAND_SIZE) != 0) {
-    LogMan::Msg::EFmt("IRET only implemented for 64bit and 32bit sizes");
-    DecodeFailure = true;
-    return;
-  }
-
-  const auto GPRSize = GetGPROpSize();
+  // The operand size is 16 bits with 0x66 and 64 bits only with REX.W: IRET in 64-bit mode pops 4-byte values. Each value is
+  // zero-extended.
+  const auto GPRSize = (Op->Flags & X86Tables::DecodeFlags::FLAG_OPERAND_SIZE)   ? OpSize::i16Bit :
+                       (Op->Flags & X86Tables::DecodeFlags::FLAG_REX_WIDENING) ? OpSize::i64Bit :
+                                                                                   OpSize::i32Bit;
 
   // IRET with RFLAGS.NT = 1 in IA-32e mode (64-bit and compatibility mode alike) raises #GP(0) before it pops anything
   // (Intel SDM, IRET). User mode sets NT with POPF, and anti-tamper code checks for this fault to tell hardware from a
@@ -151,7 +148,7 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
     StartNewBlock();
 
     // The #GP is a fault, so RIP points at the IRET itself, with its frame still on the stack.
-    _StoreContextGPR(GPRSize, GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
+    _StoreContextGPR(GetGPROpSize(), GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
 
     IR::BreakDefinition Reason {};
     Reason.ErrorRegister = 0;
