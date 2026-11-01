@@ -1098,6 +1098,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return HostCode;
   }
 
+  // Threads running the same code miss on the same entry at the same time. If they each compile it, the copies fill the code
+  // buffer and the clear that follows makes all of them miss together again. So take turns, and look again when it's our turn.
+  // Taken before the disk cache lookup, so that a cached block is only loaded once too.
+  // No fork can see this held: forking takes CodeInvalidationMutex exclusively.
+  std::lock_guard EntryCompileLock(EntryCompileLocks[(GuestRIP ^ (GuestRIP >> 10) ^ (GuestRIP >> 20)) % EntryCompileLocks.size()]);
+  // The code buffer may have been replaced while waiting. The other thread's block is in the lookup cache of the latest one.
+  Thread->CPUBackend->SyncCodeBufferUpdate();
+  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+    return HostCode;
+  }
+
   auto CollectUnregisteredPages = [](LookupCache* Cache, const auto& Pages) {
     SmallInlineVector<uint64_t, 8> UnregisteredPages;
     bool AnyMayBeRegistered = false;
