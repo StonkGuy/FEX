@@ -56,6 +56,7 @@ insn-straddle       insn_straddle_test          PASS -
 insn-toolong        insn_toolong_test           PASS -
 priv-gp             priv_gp_test                PASS -
 decode-race         decode_race_test            PASS -
+fork-diskcache      fork_diskcache_test         PASS FEX_DISKCACHE=1
 syscall-efault      syscall_efault_test         PASS FEX_NEEDSSECCOMP=1
 sigreturn-syscallinfo sigreturn_syscallinfo_test PASS -
 sigsys-redirect     sigsys_redirect_test        PASS FEX_NEEDSSECCOMP=1
