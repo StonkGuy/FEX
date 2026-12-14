@@ -3,8 +3,8 @@
 // Regression guard: a process that forks while FEX's disk cache is storing compiled code must not leave the child
 // hung. FEX forks with a raw clone that keeps only the forking thread; the disk cache's writer thread does not exist
 // in the child, and a child that still reads or writes the cache can wait forever on state that thread owned (a
-// hung child sleeping on a futex was seen live in Wine's process start-up, and VRChat intermittently stopped before
-// joining a world). Upstream FEX-Emu 90ef268d ("DiskCache: Disable on fork") turns the cache off in the child.
+// hung child sleeping on a futex was seen live in Wine's process start-up). Upstream FEX-Emu 90ef268d ("DiskCache:
+// Disable on fork") turns the cache off in the child.
 //
 // A chain of LEVELS processes: each level runs a function no earlier level ran (so FEX compiles a new block from the
 // binary and queues it for the disk cache), then forks; the child carries the chain on and the parent waits for it.
