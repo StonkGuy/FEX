@@ -79,6 +79,11 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     };
     // This is the thread's current signal mask
     FEX::HLE::GuestSAMask CurrentSignalMask {};
+    // Cached host kernel signal mask for eliding no-op rt_sigprocmask syscalls
+    uint64_t CurrentHostSignalMask {};
+    bool CurrentHostSignalMaskValid {};
+    bool PendingSigSuspendRestore {};
+    bool HostReturnMaskInvalid {};
     // The mask prior to a suspend
     FEX::HLE::GuestSAMask PreviousSuspendMask {};
 
