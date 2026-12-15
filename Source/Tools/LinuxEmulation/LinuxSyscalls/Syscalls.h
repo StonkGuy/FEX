@@ -319,6 +319,8 @@ public:
   int OpenCodeMapFile() override;
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
+  FEXCore::HLE::ExecutableRangeAndSection QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState* Thread,
+                                                                               uint64_t Address) final override;
 
   ///// FORK tracking /////
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread);

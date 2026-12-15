@@ -7,6 +7,7 @@
 #include <FEXCore/Core/CodeCache.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/WorkQueueThread.h>
 #include <FEXCore/fextl/memory.h>
@@ -15,6 +16,8 @@
 #include <FEXCore/fextl/robin_map.h>
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
+#include <array>
+#include <cstring>
 #include <stdint.h>
 #include <mutex>
 #include <optional>
@@ -58,14 +61,35 @@ namespace DiskCache {
   };
 
   struct IndexEntry {
-    IndexedDB* DB;
-    uint64_t Offset;
-    uint32_t Size;
-    uint32_t GuestSize;
-    XXH128_hash_t GuestHash;
+    IndexedDB* DB {};
+    uint64_t Offset {};
+    uint32_t Size {};
+    uint32_t GuestSize {};
+    XXH128_hash_t GuestHash {};
     fextl::shared_ptr<fextl::vector<uint8_t>> MemoryBlob;
-    fextl::vector<uint32_t> GuestExtents;
+    std::array<uint32_t, 2> InlineExtents {};
+    fextl::vector<uint32_t> OverflowExtents;
+    uint32_t ExtentsCount {};
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUEntry;
+
+    std::span<const uint32_t> GetGuestExtents() const {
+      if (ExtentsCount <= InlineExtents.size()) {
+        return {InlineExtents.data(), ExtentsCount};
+      }
+      return OverflowExtents;
+    }
+
+    void SetGuestExtents(std::span<const uint32_t> Extents) {
+      ExtentsCount = static_cast<uint32_t>(Extents.size());
+      if (ExtentsCount <= InlineExtents.size()) {
+        if (ExtentsCount) {
+          memcpy(InlineExtents.data(), Extents.data(), ExtentsCount * sizeof(uint32_t));
+        }
+        OverflowExtents.clear();
+      } else {
+        OverflowExtents.assign(Extents.begin(), Extents.end());
+      }
+    }
   };
 
   struct IndexCacheHead {
@@ -115,17 +139,27 @@ namespace DiskCache {
 
   struct CodeHitData {
     fextl::vector<uint8_t> Blob;
+    fextl::vector<uint64_t> GuestPagesStorage;
     std::span<uint8_t> HostCode;
     std::span<const uint64_t> GuestPages;
     std::span<uint64_t> EntryPointRIPs;
     std::span<const uint32_t> EntryPointHostOffsets;
 
-    // the spans above point to memory owned by the Blob vec, so it's important this can't be copied
+    // the spans above point to memory owned by the Blob/GuestPagesStorage vecs, so it's important this can't be copied
     CodeHitData() = default;
     CodeHitData(CodeHitData&&) = default;
     CodeHitData& operator=(CodeHitData&&) = default;
     CodeHitData(const CodeHitData&) = delete;
     CodeHitData& operator=(const CodeHitData&) = delete;
+
+    void Reset() {
+      Blob.clear();
+      GuestPagesStorage.clear();
+      HostCode = {};
+      GuestPages = {};
+      EntryPointRIPs = {};
+      EntryPointHostOffsets = {};
+    }
   };
 
   using Index = fextl::robin_map<uint64_t, IndexCacheHead>;
@@ -191,11 +225,13 @@ namespace DiskCache {
   public:
     void Init(FEXCore::Context::ContextImpl* CTX);
 
-    std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
-                                      std::optional<uint64_t>& GuestCodeKey);
+    bool Lookup(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
+                const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t MaxInst,
+                std::optional<uint64_t>& GuestCodeKey, CodeHitData& HitData, bool& DecoderSetup);
     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
-                  std::optional<ExecutableFileSectionInfo> Region);
-    bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
+                  const std::optional<ExecutableFileSectionInfo>& Region);
+    bool Store(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
+               const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
 

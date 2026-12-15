@@ -318,6 +318,29 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
   return {Entry->first, Entry->second.Length, Entry->second.Prot.Writable};
 }
 
+FEXCore::HLE::ExecutableRangeAndSection
+SyscallHandler::QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
+
+  auto EntryIt = VMATracking.FindVMAEntry(Address);
+  if (EntryIt == VMATracking.VMAs.end()) {
+    return {{0, 0, false}, std::nullopt};
+  }
+
+  const auto& [MappingBaseAddr, Entry] = *EntryIt;
+  FEXCore::HLE::ExecutableRangeInfo Range {0, 0, false};
+  if (Entry.Prot.Executable ||
+      (Entry.Prot.Readable && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC))) {
+    Range = {MappingBaseAddr, Entry.Length, Entry.Prot.Writable};
+  }
+
+  if (Entry.Resource && Entry.Resource->MappedFile) {
+    return {Range, BuildSectionInfo(*Entry.Resource, MappingBaseAddr, Entry.Length)};
+  }
+
+  return {Range, std::nullopt};
+}
+
 struct ReadELFHeadersResult {
   fextl::vector<Elf64_Phdr> ProgramHeaders;
   fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations;

@@ -10,6 +10,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/vector.h>
 
@@ -224,4 +225,41 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
     Cache()->UpdateDynamicL1Stats(Thread, 0x3000ULL + i * 16, 0x500000ULL + i * 16);
   }
   CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+}
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - ClearCache resets BlockLinks, BlockList, and CodePages") {
+  auto* Shared = Cache()->Shared;
+  REQUIRE(Shared != nullptr);
+
+  const std::array<uint64_t, 2> Pages {0x10000ULL, 0x11000ULL};
+  const std::array<uint64_t, 1> EntryPoints {0x10020ULL};
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    CHECK(Shared->AddBlockExecutableRange(EntryPoints, Pages[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk));
+    CHECK(Shared->AddBlockExecutableRange(EntryPoints, Pages[1], FEXCore::Utils::FEX_PAGE_SIZE, wlk));
+    Shared->AddBlockMapping(0x10020ULL, Pages, reinterpret_cast<void*>(0x12340000ULL), wlk);
+    Shared->AddBlockLink(0x10020ULL, nullptr, +[](FEXCore::Context::ExitFunctionLinkData*) {}, wlk);
+  }
+
+  REQUIRE(Shared->CodePages.size() == 2);
+  REQUIRE(Shared->BlockList.size() == 1);
+  REQUIRE(Shared->BlockLinks->size() == 1);
+
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->ClearCache(wlk);
+  }
+
+  CHECK(Shared->CodePages.empty());
+  CHECK(Shared->BlockList.empty());
+  CHECK(Shared->BlockLinks->empty());
+
+  // Re-populating after ClearCache must continue to work cleanly.
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    CHECK(Shared->AddBlockExecutableRange(EntryPoints, Pages[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk));
+    Shared->AddBlockMapping(0x10020ULL, Pages, reinterpret_cast<void*>(0x56780000ULL), wlk);
+    Shared->AddBlockLink(0x10020ULL, nullptr, +[](FEXCore::Context::ExitFunctionLinkData*) {}, wlk);
+  }
+  CHECK(Cache()->FindBlock(Thread, 0x10020ULL) == 0x56780000ULL);
 }
