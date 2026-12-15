@@ -439,17 +439,17 @@ public:
   // This approach has not been fully vetted yet.
   // Also note that L1 lookups might be inlined in the JIT Dispatcher and/or block ends.
   [[nodiscard]]
-  auto AcquireReadLock() {
+  LookupCacheReadLockToken AcquireReadLock() {
     return Shared->AcquireReadLock();
   }
 
   [[nodiscard]]
-  auto AcquireWriteLock() {
+  LookupCacheWriteLockToken AcquireWriteLock() {
     return Shared->AcquireWriteLock();
   }
 
   [[nodiscard]]
-  auto AcquireWriteLock(FEXCore::Core::InternalThreadState* Thread) {
+  LookupCacheWriteLockToken AcquireWriteLock(FEXCore::Core::InternalThreadState* Thread) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
       (Thread && Thread->ThreadStats) ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
     return Shared->AcquireWriteLock();
