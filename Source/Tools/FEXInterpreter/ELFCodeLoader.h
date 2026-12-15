@@ -422,6 +422,9 @@ public:
       auto ThreadObject = static_cast<FEX::HLE::ThreadStateObject*>(Thread->FrontendPtr);
       ThreadObject->persona = Personality;
     }
+    if ((Personality & READ_IMPLIES_EXEC) && FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetAnyThreadHasReadImpliesExec();
+    }
 
     // What about ASLR and such ?
     // ADDR_LIMIT_3GB STACK -> 0xc0000000 else -> 0xFFFFe000

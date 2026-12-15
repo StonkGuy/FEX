@@ -175,11 +175,11 @@ VMATracking::VMACIterator VMATracking::FindVMAEntry(uint64_t GuestAddr) const {
 }
 
 // Set or Replace mappings in a range with a new mapping
-void VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
-                                uintptr_t Length, VMAFlags Flags, VMAProt Prot) {
+bool VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
+                                uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec) {
   Mutex.check_lock_owned_by_self_as_write();
 
-  DeleteVMARange(CTX, Base, Length, MappedResource);
+  const bool TouchedExecutable = DeleteVMARange(CTX, Base, Length, ReadImpliesExec, MappedResource);
 
   auto PrevResVMA = MappedResource ? MappedResource->FirstVMA : nullptr;
   auto NextResVMA = PrevResVMA ? PrevResVMA->ResourceNextVMA : nullptr;
@@ -201,13 +201,21 @@ void VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* 
   } else if (MappedResource) {
     ListInsertAfter(PrevResVMA, &Iter->second);
   }
+
+  return TouchedExecutable;
 }
 
 // Remove mappings in a range, possibly splitting them if needed and
 // freeing their associated MappedResource unless it is equal to PreservedMappedResource
-void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base, uintptr_t Length, MappedResource* PreservedMappedResource) {
+bool VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
+                                 MappedResource* PreservedMappedResource) {
   Mutex.check_lock_owned_by_self_as_write();
 
+  if (Length == 0) {
+    return false;
+  }
+
+  bool TouchedExecutable = false;
   const auto Top = Base + Length;
 
   // find the first Mapping at or after the Range ends, or ::end()
@@ -227,6 +235,8 @@ void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
       // Mapping ends before the Range start, exit
       break;
     } else {
+      TouchedExecutable |= Current->Prot.IsExecutable(ReadImpliesExec);
+
       const bool HasFirstPart = MapBase < Base;
       const bool HasTrailingPart = MapTop > Top;
 
@@ -291,6 +301,8 @@ void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
       }
     }
   }
+
+  return TouchedExecutable;
 }
 
 void VMATracking::FlushPendingResourceDeletions() {
@@ -299,12 +311,12 @@ void VMATracking::FlushPendingResourceDeletions() {
 }
 
 // Change flags of mappings in a range and split the mappings if needed
-void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAProt NewProt) {
+bool VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAProt NewProt, bool ReadImpliesExec) {
   Mutex.check_lock_owned_by_self_as_write();
 
   // Handle 0 size as no-op like the kernel
   if (Length == 0) {
-    return;
+    return false;
   }
 
   // This needs to handle multiple split-merge strategies:
@@ -314,6 +326,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
   // 4) Partial overlapping merge. The most interesting strategy.
   //    - More information below about this one.
 
+  bool TouchedExecutable = false;
   auto Top = Base + Length;
 
   // find the first Mapping at or after the Range ends, or ::end()
@@ -391,6 +404,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       }
     }
 
+    TouchedExecutable |= CurrentProt.IsExecutable(ReadImpliesExec);
+
     // Change CurrentVMA's protections
     Current->Prot = NewProt;
 
@@ -401,6 +416,10 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
     // Next loop will pick up the next check.
     Length = CurrentBase - Base;
     Top = Base + Length;
+  }
+
+  if (MappingIter == VMAs.end()) {
+    return TouchedExecutable;
   }
 
   auto Current = &MappingIter->second;
@@ -420,6 +439,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
     // Exact encompassing, quite common.
     // [CurrentBase ======================== CurrentTop)
     // [Base ====================================== Top)
+    TouchedExecutable |= CurrentProt.IsExecutable(ReadImpliesExec);
     Current->Prot = NewProt;
   } else if (CurrentBase == Base && CurrentTop > Top) {
     // Merge strategy 2)
@@ -434,6 +454,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
     // 2) Insert new node at [CurrentBase+Length, CurrentTop)
 
     // 1) Set new permissions
+    TouchedExecutable |= CurrentProt.IsExecutable(ReadImpliesExec);
     Current->Prot = NewProt;
 
     // Trim end of original mapping
@@ -475,6 +496,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
     // 3) If there is tail length still, Insert another new VMA with CurrentVMA data.
 
     const bool HasTailData = CurrentTop > Top;
+
+    TouchedExecutable |= CurrentProt.IsExecutable(ReadImpliesExec);
 
     // Trim end of original mapping
     Current->Length = Base - CurrentBase;
@@ -533,6 +556,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
   } else {
     ERROR_AND_DIE_FMT("Unexpected {} Merge strategy! [0x{:x}, 0x{:x}) Versus [0x{:x}, 0x{:x})\n", __func__, CurrentBase, CurrentTop, Base, Top);
   }
+
+  return TouchedExecutable;
 }
 
 // This matches the peculiarities algorithm used in linux ksys_shmdt (linux kernel 5.16, ipc/shm.c)

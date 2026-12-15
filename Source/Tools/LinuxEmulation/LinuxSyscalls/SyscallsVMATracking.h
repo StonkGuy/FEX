@@ -76,6 +76,10 @@ union VMAProt {
 
   static VMAProt fromProt(int Prot);
   static VMAProt fromSHM(int SHMFlg);
+
+  [[nodiscard]] bool IsExecutable(bool ReadImpliesExec) const {
+    return Executable || (ReadImpliesExec && Readable);
+  }
 };
 
 struct VMAFlags {
@@ -115,20 +119,24 @@ struct VMATracking {
 
   // Adds a new VMA Range to be tracked, along with a `MappedResource` associated with that VMA range.
   // Primarily matches `mmap` semantics, but also used by `mremap`, and `shmat`, as they all can add new VMA ranges to be tracked.
+  // Returns true if any pre-existing executable VMA in the range was overwritten.
   // - Mutex must be unique_locked before calling
-  void TrackVMARange(FEXCore::Context::Context* Ctx, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset, uintptr_t Length,
-                     VMAFlags Flags, VMAProt Prot);
+  bool TrackVMARange(FEXCore::Context::Context* Ctx, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset, uintptr_t Length,
+                     VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec);
 
   // Deletes a VMA range provided from tracking.
   // Matches `munmap` semantics, and `mremap` with `MREMAP_DONTUNMAP` flag set.
   // Deletes internal `MappedResource` that correlates with the range **unless** it matches `PreservedMappedResource`
+  // Returns true if any deleted or trimmed VMA in the range was executable.
   // - Mutex must be unique_locked before calling
-  void DeleteVMARange(FEXCore::Context::Context* Ctx, uintptr_t Base, uintptr_t Length, MappedResource* PreservedMappedResource = nullptr);
+  bool DeleteVMARange(FEXCore::Context::Context* Ctx, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
+                      MappedResource* PreservedMappedResource = nullptr);
 
   // Changes the protections tracking for the VMA range provided.
   // Matches `mprotect` semantics.
+  // Returns true if any VMA in the range was previously executable.
   // - Mutex must be unique_locked before calling
-  void ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAProt Prot);
+  bool ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAProt Prot, bool ReadImpliesExec);
 
   // Deletes the SHM region mapped at Base from tracking.
   // Matches `shmdt` semantics.

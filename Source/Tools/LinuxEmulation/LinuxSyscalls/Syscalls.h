@@ -32,6 +32,7 @@ $end_info$
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 
@@ -245,27 +246,35 @@ public:
     fextl::set<uint64_t> VolatileInstructions {};
     FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
   };
-  std::optional<LateApplyExtendedVolatileMetadata> TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length,
-                                                             int prot, int flags, int fd, off_t offset,
-                                                             std::optional<FEXCore::ExecutableFileSectionInfo>& CachedSection);
+  struct TrackMmapResult {
+    std::optional<LateApplyExtendedVolatileMetadata> VolatileMetadata;
+    bool OverwroteExecutable {};
+    bool TargetExecutable {};
+  };
+  TrackMmapResult TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot, int flags, int fd,
+                            off_t offset, std::optional<FEXCore::ExecutableFileSectionInfo>& CachedSection);
 
   void AddVirtualPage(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot) override;
   using SyscallMmapInterface::AddVirtualPage;
 
-  void TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
+  bool TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
   void TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags, uint64_t NewAddress);
   void TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
   uint64_t TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
-  void TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
+  bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
+
+  void FlushPendingVMAResources(FEXCore::Core::InternalThreadState* Thread) {
+    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+    VMATracking.FlushPendingResourceDeletions();
+  }
 
   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       TM.InvalidateGuestCodeRange(Thread, Base, Length);
     }
-    if (CheckPendingVMAResources && Thread) {
-      auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
-      VMATracking.FlushPendingResourceDeletions();
+    if (CheckPendingVMAResources) {
+      FlushPendingVMAResources(Thread);
     }
   }
 
@@ -325,6 +334,10 @@ public:
 
   void SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) override {
     TM.SleepThread(CTX, Frame);
+  }
+
+  void SetAnyThreadHasReadImpliesExec() {
+    AnyThreadHasReadImpliesExec.store(true, std::memory_order_release);
   }
 
   bool NeedXIDCheck() const {
@@ -390,6 +403,8 @@ private:
 
   fextl::unique_ptr<FEX::HLE::MemAllocator> Alloc32Handler {};
   std::atomic<uint64_t> AnonSharedId {1};
+  std::atomic<bool> AnyThreadHasReadImpliesExec {false};
+  std::atomic<bool> HasForceTSO {false};
 
   static inline uint64_t GetArg(bool Is64Bit, FEXCore::Core::CpuStateFrame* Frame, size_t Arg) {
     constexpr size_t SyscallArgs = 7;
