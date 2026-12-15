@@ -674,7 +674,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
   }
 
-  CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
+  CurrentCodeBuffer = SharedCodeBuffers.GetLatest(CurrentCodeBufferGeneration);
   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
 }
 

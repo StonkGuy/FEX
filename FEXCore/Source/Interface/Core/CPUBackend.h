@@ -152,6 +152,7 @@ namespace CPU {
     // This is the code buffer containing the main code under execution by this thread.
     // CheckCodeBufferUpdate must be used before compiling new code.
     fextl::shared_ptr<CodeBuffer> CurrentCodeBuffer;
+    uint64_t CurrentCodeBufferGeneration {};
 
     // Old CodeBuffer generations required to be valid until returning from signal handlers
     fextl::vector<fextl::shared_ptr<CodeBuffer>> SignalHandlerCodeBuffers;

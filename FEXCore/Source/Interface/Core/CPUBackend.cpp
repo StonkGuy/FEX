@@ -10,6 +10,7 @@
 #include <FEXCore/Utils/PrctlUtils.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace FEXCore {
 namespace CPU {
@@ -312,7 +313,7 @@ namespace CPU {
     auto PrevCodeBuffer = CurrentCodeBuffer;
 
     // Resize the code buffer and reallocate our code size
-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
+    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer(PrevCodeBuffer, &CurrentCodeBufferGeneration);
 
     RegisterForSignalHandler(std::move(PrevCodeBuffer));
     return CurrentCodeBuffer.get();
@@ -330,10 +331,16 @@ namespace CPU {
   }
 
   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
-    auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
+    if (SharedCodeBuffers.GetGeneration() == CurrentCodeBufferGeneration && CurrentCodeBuffer != nullptr) {
+      return nullptr;
+    }
+
+    uint64_t NewGeneration {};
+    auto NewCodeBuffer = SharedCodeBuffers.GetLatest(NewGeneration);
+    CurrentCodeBufferGeneration = NewGeneration;
     if (CurrentCodeBuffer != NewCodeBuffer) {
       RegisterForSignalHandler(CurrentCodeBuffer);
-      return std::exchange(CurrentCodeBuffer, NewCodeBuffer);
+      return std::exchange(CurrentCodeBuffer, std::move(NewCodeBuffer));
     }
     return nullptr;
   }
