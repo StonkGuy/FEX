@@ -5,6 +5,7 @@
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/Core/OpcodeDispatcher.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CodeCache.h>
@@ -15,15 +16,14 @@
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
-#include <FEXCore/Utils/FileUtils.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
