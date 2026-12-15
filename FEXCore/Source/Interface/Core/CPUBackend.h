@@ -138,6 +138,10 @@ namespace CPU {
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
 
+    // Brings CurrentCodeBuffer, CallRetStack, and the thread's LookupCache up to date with SharedCodeBuffers.
+    // Returns true if the thread migrated to a newer CodeBuffer.
+    bool SyncCodeBufferUpdate();
+
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes
     // to be able to handle a 256-bit vector store to a slot.

@@ -345,6 +345,18 @@ namespace CPU {
     return nullptr;
   }
 
+  bool CPUBackend::SyncCodeBufferUpdate() {
+    if (auto Prev = CheckCodeBufferUpdate()) {
+      if (ThreadState->CallRetStackBase) {
+        Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+      }
+      auto lk = ThreadState->LookupCache->AcquireWriteLock();
+      ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+      return true;
+    }
+    return false;
+  }
+
   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
     const auto CheckCodeBuffer = [](const CodeBuffer& Buffer, uintptr_t Address) {
       const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
