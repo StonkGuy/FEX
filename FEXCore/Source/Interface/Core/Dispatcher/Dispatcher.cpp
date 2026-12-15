@@ -72,6 +72,13 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel l_Sleep;
   ARMEmitter::ForwardLabel l_CompileBlock;
   ARMEmitter::ForwardLabel l_CompileSingleStep;
+#if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+  ARMEmitter::ForwardLabel l_LookupExistingBlockFast;
+  const bool UseFastL3Lookup =
+    !FEXCore::Context::BLOCK_DEBUGGING && CTX->HostFeatures.SupportsPreserveAllABI && !CTX->HostFeatures.SupportsSVE256();
+#else
+  constexpr bool UseFastL3Lookup = false;
+#endif
 
   // Push all the register we need to save
   PushCalleeSavedRegisters();
@@ -250,7 +257,7 @@ void Dispatcher::EmitDispatcher() {
   }
 
   // Clobbers TMP1/2
-  auto EmitSignalGuardedRegion = [&](auto Body) {
+  auto EmitSignalGuardEnter = [&]() {
 #ifndef _WIN32
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
     add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
@@ -262,20 +269,23 @@ void Dispatcher::EmitDispatcher() {
     LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 1);
     strb(TMP1.W(), TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
 #endif
+  };
 
-    Body();
-
+  // Clobbers TMP2 (and Q0 if InterruptPageOffset > 32760)
+  auto EmitSignalGuardExit = [&]() -> uint64_t {
 #ifdef ARCHITECTURE_arm64ec
     ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
     strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
 #endif
 
+    uint64_t FaultPC {};
 #ifndef _WIN32
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
     sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
     str(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
 
     // Trigger segfault if any deferred signals are pending
+    FaultPC = GetCursorAddress<uint64_t>();
     constexpr size_t InterruptPageOffset =
       offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
     if constexpr (InterruptPageOffset <= 32760) {
@@ -286,6 +296,14 @@ void Dispatcher::EmitDispatcher() {
       str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
     }
 #endif
+    return FaultPC;
+  };
+
+  // Clobbers TMP1/2
+  auto EmitSignalGuardedRegion = [&](auto Body) {
+    EmitSignalGuardEnter();
+    Body();
+    (void)EmitSignalGuardExit();
   };
 
   {
@@ -317,13 +335,73 @@ void Dispatcher::EmitDispatcher() {
   {
     (void)Bind(&NoBlock);
 
-    EmitSignalGuardedRegion([&]() {
-      SpillStaticRegs(TMP1);
+#if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+    if (UseFastL3Lookup) {
+      ARMEmitter::ForwardLabel l_Miss;
+      ARMEmitter::ForwardLabel l_Done;
+
+      const uint32_t PreserveSRAMask = GetPreserveAllSRAMask();
+
+      EmitSignalGuardEnter();
+
+      // Spill only preserve_all-clobbered SRA GPRs, callret_sp, and NZCV.
+      // Preserved GPRs (x9-x15, x19, x29, PF, AF), static FPRs (v16-v31), and FPCR remain untouched.
+      SpillStaticRegs(TMP1, {
+                              .GPRSpillMask = PreserveSRAMask,
+                              .FPRs = false,
+                              .NZCV = true,
+                              .FPCR = false,
+                            });
 
       if (!TMP_ABIARGS) {
         mov(ARMEmitter::XReg::x2, RipReg);
       }
 
+      ldr(ARMEmitter::XReg::x0, &l_CTX);
+      mov(ARMEmitter::XReg::x1, STATE);
+      // x2 contains guest RIP
+      ldr(ARMEmitter::XReg::x4, &l_LookupExistingBlockFast);
+
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
+      } else {
+        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
+      }
+
+      (void)cbz(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::x0, &l_Miss);
+
+      // Fast L3 hit: Result is in x0 (TMP1). Restore only PreserveAll GPRs + NZCV (and SVE predicates if enabled).
+      if (!TMP_ABIARGS) {
+        mov(TMP1, ARMEmitter::XReg::x0);
+      }
+
+      FillStaticRegs({
+        .GPRFillMask = PreserveSRAMask,
+        .FPRFillMask = 0,
+        .FPRs = false,
+        .NZCV = true,
+        .FPCR = false,
+        .CallRetSP = false,
+        .PredRegs = true,
+      });
+
+      (void)Bind(&l_Done);
+      FastLookupInterruptFaultAddress = EmitSignalGuardExit();
+      br(TMP1);
+
+      (void)Bind(&l_Miss);
+      // Fast L3 miss: Spill remaining GPRs, PF/AF, FPRs, and disable AFP bits in FPCR before CompileBlock.
+      // PreserveAll GPRs, callret_sp, and NZCV were already spilled above (and clobbered by the lookup call).
+      SpillStaticRegs(TMP1, {
+                              .GPRSpillMask = ~PreserveSRAMask,
+                              .FPRs = true,
+                              .NZCV = false,
+                              .FPCR = true,
+                              .CallRetSP = false,
+                              .PFAF = true,
+                            });
+
+      ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, State.rip));
       ldr(ARMEmitter::XReg::x0, &l_CTX);
       mov(ARMEmitter::XReg::x1, STATE);
       // x2 contains guest RIP
@@ -342,10 +420,40 @@ void Dispatcher::EmitDispatcher() {
       }
 
       FillStaticRegs();
-    });
+      (void)b(&l_Done);
+    } else
+#endif
+    {
+      EmitSignalGuardedRegion([&]() {
+        SpillStaticRegs(TMP1);
 
-    // Jump to the compiled block
-    br(TMP1);
+        if (!TMP_ABIARGS) {
+          mov(ARMEmitter::XReg::x2, RipReg);
+        }
+
+        ldr(ARMEmitter::XReg::x0, &l_CTX);
+        mov(ARMEmitter::XReg::x1, STATE);
+        // x2 contains guest RIP
+        mov(ARMEmitter::XReg::x3, 0);
+        ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
+
+        if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+          GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r4);
+        } else {
+          blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
+        }
+
+        // Result is now in x0
+        if (!TMP_ABIARGS) {
+          mov(TMP1, ARMEmitter::XReg::x0);
+        }
+
+        FillStaticRegs();
+      });
+
+      // Jump to the compiled block
+      br(TMP1);
+    }
   }
 
   {
@@ -659,6 +767,13 @@ void Dispatcher::EmitDispatcher() {
 
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
   dc64(PMFCompileSingleStep.GetConvertedPointer());
+#if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+  if (UseFastL3Lookup) {
+    (void)Bind(&l_LookupExistingBlockFast);
+    FEXCore::Utils::MemberFunctionToPointerCast PMFLookupExistingBlockFast(&FEXCore::Context::ContextImpl::LookupExistingBlockFast);
+    dc64(PMFLookupExistingBlockFast.GetConvertedPointer());
+  }
+#endif
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();
@@ -2743,6 +2858,8 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
     // Stop handlers.
     .ThreadStopHandlerAddressSpillSRA = ThreadStopHandlerAddressSpillSRA,
     .ThreadStopHandlerAddress = ThreadStopHandlerAddress,
+
+    .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
 
     // SRA information.
     .SRAGPRCount = GPRCount,

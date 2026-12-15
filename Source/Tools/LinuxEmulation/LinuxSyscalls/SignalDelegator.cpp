@@ -392,6 +392,12 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     }
   }
 
+  if (Config.FastLookupInterruptFaultAddress && ArchHelpers::Context::GetPc(ucontext) == Config.FastLookupInterruptFaultAddress) {
+    // Faulted on the deferred-signal check after a fast L3 lookup hit: non-PreserveAll static registers
+    // and flags remain live in host registers and must be spilled before StoreThreadState snapshots GuestState.
+    SpillSRA(Thread, ucontext, 0);
+  }
+
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
   // Remember the guest-visible mask of the interrupted code: rt_sigreturn puts it back (SignalMaskFix).
   // Matches Linux sigmask_to_save(): if waking from rt_sigsuspend, consume TIF_RESTORE_SIGMASK so the frame

@@ -142,6 +142,9 @@ protected:
     // with certain canned values that accelerate some operations. Will (obviously)
     // not load predicates, even if set to true, on host systems that do not support SVE.
     bool SetPredRegs {};
+
+    // Whether or not FillSpecialRegs should enable FEAT_AFP bits (NEP/AH) in FPCR.
+    bool SetAFP {true};
   };
   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
 
@@ -154,6 +157,9 @@ protected:
     uint32_t FPRSpillMask {~0U};
     bool FPRs {true};
     bool NZCV {true};
+    bool FPCR {true};
+    bool CallRetSP {true};
+    std::optional<bool> PFAF {std::nullopt};
   };
 
   struct FillStaticRegOptions final {
@@ -163,6 +169,9 @@ protected:
     uint32_t FPRFillMask {~0U};
     bool FPRs {true};
     bool NZCV {true};
+    bool FPCR {true};
+    bool CallRetSP {true};
+    std::optional<bool> PredRegs {std::nullopt};
   };
 
   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
@@ -212,6 +221,7 @@ protected:
   // - Low 128-bits of v8-v31
   size_t SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs = true);
   void FillForPreserveAllABICall(bool FPRs = true);
+  uint32_t GetPreserveAllSRAMask() const;
 
   size_t SpillForABICall(bool SupportsPreserveAllABI, ARMEmitter::Register TmpReg, bool FPRs = true) {
     if (SupportsPreserveAllABI) {

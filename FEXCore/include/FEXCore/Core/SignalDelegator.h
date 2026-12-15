@@ -46,6 +46,9 @@ struct SignalDelegatorConfig {
   uint64_t ThreadStopHandlerAddressSpillSRA;
   uint64_t ThreadStopHandlerAddress {};
 
+  // InterruptFaultPage store PC on Dispatcher's fast L3 lookup path, where non-clobbered SRA registers remain live.
+  uint64_t FastLookupInterruptFaultAddress {};
+
   // SRA information.
   uint16_t SRAGPRCount;
   uint16_t SRAFPRCount;

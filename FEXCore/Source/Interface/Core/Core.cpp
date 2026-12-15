@@ -869,6 +869,25 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+  if constexpr (BLOCK_DEBUGGING) {
+    if (BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
+      return 0;
+    }
+  }
+
+  auto Thread = Frame->Thread;
+
+  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets looked up or compiled.
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+
+  // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
+  Thread->CPUBackend->SyncCodeBufferUpdate();
+
+  // Pure-integer L1/L2/L3 lookup (Dispatcher checks L1/L2 before falling through here).
+  return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+}
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.

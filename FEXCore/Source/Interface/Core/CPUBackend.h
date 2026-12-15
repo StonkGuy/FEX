@@ -138,9 +138,18 @@ namespace CPU {
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
 
+    bool HasCodeBufferUpdate() const {
+      return SharedCodeBuffers.GetGeneration() != CurrentCodeBufferGeneration || CurrentCodeBuffer == nullptr;
+    }
+
     // Brings CurrentCodeBuffer, CallRetStack, and the thread's LookupCache up to date with SharedCodeBuffers.
     // Returns true if the thread migrated to a newer CodeBuffer.
-    bool SyncCodeBufferUpdate();
+    bool SyncCodeBufferUpdate() {
+      if (!HasCodeBufferUpdate()) [[likely]] {
+        return false;
+      }
+      return SyncCodeBufferUpdateSlow();
+    }
 
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes
@@ -164,6 +173,7 @@ namespace CPU {
     SharedCodeBufferManager& SharedCodeBuffers;
 
   private:
+    FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) bool SyncCodeBufferUpdateSlow();
     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
   };
 

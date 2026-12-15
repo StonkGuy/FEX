@@ -148,3 +148,26 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "CompileBlock - SyncCodeBufferUpdate pre
 
   munmap(GuestPage, 4096);
 }
+
+TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated CodeBuffer before L3 lookup") {
+  std::weak_ptr<FEXCore::CPU::CodeBuffer> WeakBufferA = CTXImpl->GetLatest();
+  auto* SharedA = Thread2->LookupCache->Shared;
+  constexpr uint64_t GuestRIP = 0x70000ULL;
+  {
+    auto lk = SharedA->AcquireWriteLock();
+    const std::array<uint64_t, 1> Pages {GuestRIP};
+    SharedA->AddBlockMapping(GuestRIP, Pages, reinterpret_cast<void*>(0xCAFE0000ULL), lk);
+  }
+
+  Thread1->CPUBackend->ClearCache();
+  REQUIRE(Thread1->LookupCache->Shared != SharedA);
+  REQUIRE(Thread2->LookupCache->Shared == SharedA);
+  REQUIRE_FALSE(WeakBufferA.expired());
+
+  // LookupExistingBlockFast must sync Thread2 to Buffer B before L3 lookup,
+  // releasing Buffer A and returning 0 instead of Buffer A's stale entry.
+  CHECK(CTXImpl->LookupExistingBlockFast(Thread2->CurrentFrame, GuestRIP) == 0);
+  CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
+  CHECK(WeakBufferA.expired());
+  CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+}

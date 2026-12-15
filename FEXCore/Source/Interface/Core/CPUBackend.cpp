@@ -345,7 +345,7 @@ namespace CPU {
     return nullptr;
   }
 
-  bool CPUBackend::SyncCodeBufferUpdate() {
+  FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
     if (auto Prev = CheckCodeBufferUpdate()) {
       if (ThreadState->CallRetStackBase) {
         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);

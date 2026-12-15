@@ -225,3 +225,80 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
   }
   CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
 }
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast L3 hit, conflict re-hit, and miss") {
+  auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+  constexpr uint64_t GuestAddr = 0x90010ULL;
+  constexpr uintptr_t HostAddr = 0xFACE0000ULL;
+  const std::array<uint64_t, 1> Pages {0x90000ULL};
+
+  // Uncached block misses cleanly and leaves DeferredSignalRefCount balanced.
+  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
+  CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+
+  // Populate only Shared L3 (bypassing thread-local L1/L2).
+  {
+    auto lk = Cache()->Shared->AcquireWriteLock();
+    Cache()->Shared->AddBlockMapping(GuestAddr, Pages, reinterpret_cast<void*>(HostAddr), lk);
+  }
+  REQUIRE_FALSE(HasL1Entry(GuestAddr));
+
+  // First L3 lookup populates L1/L2 and CachedCodePages.
+  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
+  CHECK(HasL1Entry(GuestAddr, HostAddr));
+  CHECK(HasL2Entry(GuestAddr, HostAddr));
+  CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+
+  // Evict from L1 with a colliding entry (keeping CachedCodePages populated), then re-hit via L3.
+  const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 20);
+  const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
+  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+  REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr));
+
+  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
+  CHECK(HasL1Entry(GuestAddr, HostAddr));
+
+  // Invalidate L1/L2 and Shared L3; LookupExistingBlockFast must miss again.
+  CHECK(Cache()->InvalidateCacheRange(0x90000ULL, 0x1000ULL));
+  CHECK(Cache()->Shared->InvalidateRange(0x90000ULL, 0x1000ULL));
+  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
+}
+
+TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit threshold overflow") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHEINCREASECOUNTHEURISTIC, "18446744073709551615");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHEDECREASECOUNTHEURISTIC, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "1");
+
+  FEXCore::HostFeatures Features {};
+  Features.DCacheLineLog2 = 4;
+  Features.ProcessFeatures.Is64BitMode = 1;
+
+  FEXCore::SignalDelegator SignalDelegator {};
+  TestSyscallHandler SyscallHandler {};
+  auto CTX = FEXCore::Context::Context::CreateNewContext(Features);
+  CTX->SetSignalDelegator(&SignalDelegator);
+  CTX->SetSyscallHandler(&SyscallHandler);
+  REQUIRE(CTX->InitCore());
+
+  auto* Thread = CTX->CreateThread(nullptr);
+  REQUIRE(Thread != nullptr);
+
+  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
+  REQUIRE(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
+
+  for (size_t i = 0; i < 1023; ++i) {
+    Thread->LookupCache->UpdateDynamicL1Stats(Thread, 0x1000ULL + i * 16, 0x400000ULL + i * 16);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+  Thread->LookupCache->UpdateDynamicL1Stats(Thread, 0x2000ULL, 0x500000ULL);
+
+  // With __uint128_t comparison, UINT64_MAX * PeriodMs does not wrap and falsely trigger L1 growth.
+  CHECK(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
+
+  CTX->DestroyThread(Thread);
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}
