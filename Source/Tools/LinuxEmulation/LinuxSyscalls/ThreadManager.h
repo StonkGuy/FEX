@@ -27,6 +27,7 @@ $end_info$
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sys/stat.h>
@@ -84,6 +85,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     bool CurrentHostSignalMaskValid {};
     bool PendingSigSuspendRestore {};
     bool HostReturnMaskInvalid {};
+    // Deferred signal frame base index whose Top.SigMask must be overridden when DeferGuard exits.
+    size_t DeferredHostMaskOverrideBase {std::numeric_limits<size_t>::max()};
     // The mask prior to a suspend
     FEX::HLE::GuestSAMask PreviousSuspendMask {};
 
