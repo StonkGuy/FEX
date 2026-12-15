@@ -907,22 +907,37 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
-        for (auto& CodePage : Hit->GuestPages) {
-          // Protect before publishing, see the comment at the JIT path below.
-          if (!Thread->LookupCache->HasBlockExecutableRange(CodePage)) {
-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
+        fextl::vector<uint64_t> UnregisteredPages;
+        {
+          auto rlk = Thread->LookupCache->AcquireReadLock();
+          for (auto& CodePage : Hit->GuestPages) {
+            if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
+              UnregisteredPages.push_back(CodePage);
+            }
           }
-          Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        }
+        for (auto CodePage : UnregisteredPages) {
+          // Protect before publishing, see the comment at the JIT path below.
+          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
         }
 
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
+        // Phase 3: Single write lock around both executable-range publication and block-mapping insertion.
         uintptr_t CachedHostCode = 0;
-        for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
-          void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
-          Thread->LookupCache->AddBlockMapping(Thread, Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr);
-          if (Hit->EntryPointRIPs[i] == GuestRIP) {
-            CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+        {
+          auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
+          for (auto& CodePage : Hit->GuestPages) {
+            Thread->LookupCache->AddBlockExecutableRange(Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+          }
+
+          for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
+            void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
+            Thread->LookupCache->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, wlk);
+            if (Hit->EntryPointRIPs[i] == GuestRIP) {
+              CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+            }
           }
         }
 
@@ -997,27 +1012,36 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     }
   }
 
+  const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
+    NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
   fextl::vector<uint64_t> CodePages;
 
   if (NeedsAddGuestCodeRanges) {
+    // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
     // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
     // contain code, inform the frontend so it can setup SMC detection.
     // The page must be protected before it is published as containing code: another thread compiling from the same
     // page skips the protection once it sees the page registered, and would otherwise run its block (and write to the
     // page without faulting) before the first thread's mprotect lands. Invalidation can't interleave here, it takes
     // CodeInvalidationMutex exclusively.
-    auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
-    for (auto CodePage : BlockInfo->CodePages) {
-      if (!Thread->LookupCache->HasBlockExecutableRange(CodePage)) {
-        SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+
+    fextl::vector<uint64_t> UnregisteredPages;
+    {
+      auto rlk = Thread->LookupCache->AcquireReadLock();
+      for (auto CodePage : BlockInfo->CodePages) {
+        if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
+          UnregisteredPages.push_back(CodePage);
+        }
       }
-      Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+    for (auto CodePage : UnregisteredPages) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
     }
   }
 
-  // Disk Cache
+  // Phase 2: Disk Cache / CodeMap outside LookupCache lock
   if (!CodeCache.IsGeneratingCache) {
     if (DiskCacheGuestCodeKey) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
@@ -1028,8 +1052,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       fextl::vector<uint8_t> GuestCodeCopy(Length);
       if (FEXCore::Utils::FaultSafeRead::Copy(GuestCodeCopy.data(), reinterpret_cast<const void*>(StartAddr), Length)) {
         std::span<const uint8_t> GuestCode = GuestCodeCopy;
-        const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
-          NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
         DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
       }
     }
@@ -1039,9 +1061,19 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     }
   }
 
-  // Insert to lookup cache
-  for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+  // Phase 3: Single write lock around executable-range publication and block-mapping insertion.
+  if (NeedsAddGuestCodeRanges || !CompiledCode.EntryPoints.empty()) {
+    auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
+    if (NeedsAddGuestCodeRanges) {
+      for (auto CodePage : BlockInfo->CodePages) {
+        Thread->LookupCache->AddBlockExecutableRange(BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+      }
+    }
+
+    // Insert to lookup cache
+    for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, wlk);
+    }
   }
 
   // Clear any relocations that might have been generated

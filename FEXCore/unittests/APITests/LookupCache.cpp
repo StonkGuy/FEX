@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT
+#include <catch2/catch_test_macros.hpp>
+
+#include "Interface/Context/Context.h"
+#include "Interface/Core/LookupCache.h"
+
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/HostFeatures.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <thread>
+
+namespace {
+class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return {0, UINT64_MAX, true};
+  }
+
+  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return std::nullopt;
+  }
+};
+
+struct LookupCacheTestFixture {
+  LookupCacheTestFixture() {
+    FEXCore::Config::Initialize();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHEINCREASECOUNTHEURISTIC, "250");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHEDECREASECOUNTHEURISTIC, "50");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "0");
+
+    FEXCore::HostFeatures Features {};
+    Features.DCacheLineLog2 = 4;
+    Features.ProcessFeatures.Is64BitMode = 1;
+
+    CTX = FEXCore::Context::Context::CreateNewContext(Features);
+    CTX->SetSignalDelegator(&SignalDelegator);
+    CTX->SetSyscallHandler(&SyscallHandler);
+    REQUIRE(CTX->InitCore());
+
+    Thread = CTX->CreateThread(nullptr);
+    REQUIRE(Thread != nullptr);
+  }
+
+  ~LookupCacheTestFixture() {
+    if (Thread) {
+      CTX->DestroyThread(Thread);
+    }
+    CTX.reset();
+    FEXCore::Config::Shutdown();
+  }
+
+  FEXCore::LookupCache* Cache() const {
+    return Thread->LookupCache.get();
+  }
+
+  static_assert(sizeof(FEXCore::LookupCache::LookupCacheEntry) == 16);
+
+  bool HasL1Entry(uint64_t GuestAddress, uintptr_t ExpectedHost = 0) const {
+    const auto Mask = Cache()->GetScaledL1PointerMask() >> 4;
+    const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
+    const auto& Entry = L1[GuestAddress & Mask];
+    if (Entry.GuestCode != GuestAddress) {
+      return false;
+    }
+    return ExpectedHost == 0 || Entry.HostCode == ExpectedHost;
+  }
+
+  bool HasL2Entry(uint64_t GuestAddress, uintptr_t ExpectedHost = 0) const {
+    const auto MaskedAddr = GuestAddress & (Cache()->GetVirtualMemorySize() - 1);
+    const auto PageIndex = MaskedAddr >> 12;
+    const auto PageOffset = MaskedAddr & 0x0FFF;
+    const auto* Pointers = reinterpret_cast<const uintptr_t*>(Cache()->GetPagePointer());
+    const auto LocalPagePointer = Pointers[PageIndex];
+    if (!LocalPagePointer) {
+      return false;
+    }
+    const auto* BlockPointers = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(LocalPagePointer);
+    if (BlockPointers[PageOffset].GuestCode != GuestAddress) {
+      return false;
+    }
+    return ExpectedHost == 0 || BlockPointers[PageOffset].HostCode == ExpectedHost;
+  }
+
+  // Add a mapping and populate both L1 and L2 (by triggering an L1 collision then looking up through L3).
+  void InsertAndCacheInL1L2(uint64_t GuestAddress, std::span<const uint64_t> CodePages, uintptr_t HostAddress) {
+    Cache()->AddBlockMapping(Thread, GuestAddress, CodePages, reinterpret_cast<void*>(HostAddress));
+    // Evict GuestAddress from L1 using an address aliasing to the same L1 slot across all L1 sizes (MAX_L1_ENTRIES = 1 << 20).
+    const uint64_t CollidingAddress = GuestAddress ^ (1ULL << 20);
+    const std::array<uint64_t, 1> CollidingPages {CollidingAddress & ~0xFFFULL};
+    Cache()->AddBlockMapping(Thread, CollidingAddress, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+    REQUIRE(Cache()->FindBlock(Thread, GuestAddress) == HostAddress);
+    REQUIRE(HasL1Entry(GuestAddress, HostAddress));
+    REQUIRE(HasL2Entry(GuestAddress, HostAddress));
+  }
+
+  FEXCore::SignalDelegator SignalDelegator {};
+  TestSyscallHandler SyscallHandler {};
+  fextl::unique_ptr<FEXCore::Context::Context> CTX;
+  FEXCore::Core::InternalThreadState* Thread {};
+};
+} // namespace
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange length zero") {
+  const std::array<uint64_t, 1> PageZero {0x0000ULL};
+  const std::array<uint64_t, 1> PageTen {0x10000ULL};
+  InsertAndCacheInL1L2(0x0100ULL, PageZero, 0x100100ULL);
+  InsertAndCacheInL1L2(0x10080ULL, PageTen, 0x110080ULL);
+
+  // Length == 0 must be a no-op even when Start == 0 (regression guard for (0 + 0 - 1) >> 12 wrap).
+  CHECK_FALSE(Cache()->InvalidateCacheRange(0, 0));
+  CHECK_FALSE(Cache()->InvalidateCacheRange(0x10000ULL, 0));
+  CHECK(HasL1Entry(0x0100ULL, 0x100100ULL));
+  CHECK(HasL2Entry(0x0100ULL, 0x100100ULL));
+  CHECK(HasL1Entry(0x10080ULL, 0x110080ULL));
+  CHECK(HasL2Entry(0x10080ULL, 0x110080ULL));
+}
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange small and multi-page ranges") {
+  const std::array<uint64_t, 1> P1 {0x10000ULL};
+  const std::array<uint64_t, 1> P2 {0x20000ULL};
+  const std::array<uint64_t, 1> P3 {0x30000ULL};
+  const std::array<uint64_t, 1> P4 {0x40000ULL};
+  const std::array<uint64_t, 1> P5 {0x50000ULL};
+  const std::array<uint64_t, 2> PMulti {0x60000ULL, 0x61000ULL};
+
+  InsertAndCacheInL1L2(0x10010ULL, P1, 0x210000ULL);
+  InsertAndCacheInL1L2(0x20020ULL, P2, 0x220000ULL);
+  InsertAndCacheInL1L2(0x30030ULL, P3, 0x230000ULL);
+  InsertAndCacheInL1L2(0x40040ULL, P4, 0x240000ULL);
+  InsertAndCacheInL1L2(0x50050ULL, P5, 0x250000ULL);
+  InsertAndCacheInL1L2(0x60060ULL, PMulti, 0x260000ULL);
+
+  // Disjoint small range: misses without invalidating anything.
+  CHECK_FALSE(Cache()->InvalidateCacheRange(0x70000ULL, 0x2000ULL));
+
+  // Small range (PageCount = 2 <= CachedCodePages.size()): point-lookup path.
+  CHECK(Cache()->InvalidateCacheRange(0x20000ULL, 0x2000ULL));
+  CHECK_FALSE(HasL1Entry(0x20020ULL));
+  CHECK_FALSE(HasL2Entry(0x20020ULL));
+  CHECK_FALSE(HasL1Entry(0x30030ULL));
+  CHECK_FALSE(HasL2Entry(0x30030ULL));
+  CHECK(HasL2Entry(0x10010ULL, 0x210000ULL));
+  CHECK(HasL2Entry(0x40040ULL, 0x240000ULL));
+  CHECK(HasL2Entry(0x50050ULL, 0x250000ULL));
+  CHECK(HasL2Entry(0x60060ULL, 0x260000ULL));
+
+  // Re-invalidating the already-erased range must return false.
+  CHECK_FALSE(Cache()->InvalidateCacheRange(0x20000ULL, 0x2000ULL));
+
+  // Invalidating only the second page of a multi-page block invalidates the block in L1/L2.
+  CHECK(Cache()->InvalidateCacheRange(0x61000ULL, 0x1000ULL));
+  CHECK_FALSE(HasL1Entry(0x60060ULL));
+  CHECK_FALSE(HasL2Entry(0x60060ULL));
+}
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange huge range and overflow") {
+  const std::array<uint64_t, 1> P1 {0x10000ULL};
+  const std::array<uint64_t, 1> P5 {0x50000ULL};
+  const uint64_t TopPage = 0xFFFF'FFFF'FFFF'F000ULL;
+  const uint64_t TopAddr = 0xFFFF'FFFF'FFFF'F080ULL;
+  const std::array<uint64_t, 1> PTop {TopPage};
+
+  InsertAndCacheInL1L2(0x10010ULL, P1, 0x310000ULL);
+  InsertAndCacheInL1L2(0x50050ULL, P5, 0x350000ULL);
+  InsertAndCacheInL1L2(TopAddr, PTop, 0x390000ULL);
+
+  // PageCount = 64 > CachedCodePages.size(): scan path.
+  CHECK(Cache()->InvalidateCacheRange(0x00000ULL, 0x40000ULL));
+  CHECK_FALSE(HasL1Entry(0x10010ULL));
+  CHECK_FALSE(HasL2Entry(0x10010ULL));
+  CHECK(HasL2Entry(0x50050ULL, 0x350000ULL));
+  CHECK(HasL2Entry(TopAddr, 0x390000ULL));
+
+  // Overflowing Start + Length at top of 64-bit space must clamp cleanly.
+  CHECK(Cache()->InvalidateCacheRange(TopPage, 0x2000ULL));
+  CHECK_FALSE(HasL1Entry(TopAddr));
+  CHECK_FALSE(HasL2Entry(TopAddr));
+  CHECK(HasL2Entry(0x50050ULL, 0x350000ULL));
+
+  // Huge overflowing range spanning UINT64_MAX.
+  CHECK(Cache()->InvalidateCacheRange(0x40000ULL, UINT64_MAX));
+  CHECK_FALSE(HasL1Entry(0x50050ULL));
+  CHECK_FALSE(HasL2Entry(0x50050ULL));
+}
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1024 steady_clock sampling") {
+  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
+  constexpr size_t DoubledScaledMask = (16384 - 1) << 4;
+  REQUIRE(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
+
+  // 2047 hits within < 1s: hit #1024 checks steady_clock, sees Period < 1s, and keeps L2L3CacheHits == 1024 without resetting.
+  for (size_t i = 0; i < 2047; ++i) {
+    Cache()->UpdateDynamicL1Stats(Thread, 0x1000ULL + i * 16, 0x400000ULL + i * 16);
+  }
+  CHECK(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
+
+  // Sleep past SamplePeriod (1s); the 2048th hit has (L2L3CacheHits & 0x3FF) == 0 with L2L3CacheHits == 2048 (~1860/s >= 250/s).
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  constexpr uint64_t FinalGuest = 0x2000ULL;
+  constexpr uint64_t FinalHost = 0xDEAD0000ULL;
+  Cache()->UpdateDynamicL1Stats(Thread, FinalGuest, FinalHost);
+
+  CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+  CHECK(Thread->CurrentFrame->State.L1Mask == DoubledScaledMask);
+  CHECK(HasL1Entry(FinalGuest, FinalHost));
+
+  // Subsequent 1024 hits within < 1s after the reset do not trigger another scale step.
+  for (size_t i = 0; i < 1024; ++i) {
+    Cache()->UpdateDynamicL1Stats(Thread, 0x3000ULL + i * 16, 0x500000ULL + i * 16);
+  }
+  CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+}

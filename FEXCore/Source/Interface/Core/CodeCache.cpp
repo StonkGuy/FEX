@@ -366,14 +366,20 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
     lseek(fd, PaddedSize, SEEK_SET);
   }
 
-  // Dump code pages
-  static_assert(OrderedContainer<decltype(LookupCache.CodePages)>, "Non-deterministic data source");
+  // Dump code pages (cache contents must be deterministic, so copy and sort by page index)
+  static_assert(!OrderedContainer<decltype(LookupCache.CodePages)>, "Already deterministic; drop temporary container");
+  fextl::vector<std::pair<uint64_t, const fextl::vector<uint64_t>*>> CodePages;
+  CodePages.reserve(LookupCache.CodePages.size());
   for (const auto& [PageIndex, Entrypoints] : LookupCache.CodePages) {
+    CodePages.emplace_back(PageIndex, &Entrypoints);
+  }
+  std::ranges::sort(CodePages, {}, &std::pair<uint64_t, const fextl::vector<uint64_t>*>::first);
+  for (const auto& [PageIndex, Entrypoints] : CodePages) {
     uint64_t PageAddr = (PageIndex << 12) - SourceBinary.FileStartVA;
     ::write(fd, &PageAddr, sizeof(PageAddr));
-    uint64_t NumEntrypoints = Entrypoints.size();
+    uint64_t NumEntrypoints = Entrypoints->size();
     ::write(fd, &NumEntrypoints, sizeof(NumEntrypoints));
-    for (uint64_t Entrypoint : Entrypoints) {
+    for (uint64_t Entrypoint : *Entrypoints) {
       Entrypoint -= SourceBinary.FileStartVA;
       ::write(fd, &Entrypoint, sizeof(Entrypoint));
     }
