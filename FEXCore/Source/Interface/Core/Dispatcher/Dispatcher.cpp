@@ -338,7 +338,7 @@ void Dispatcher::EmitDispatcher() {
 #if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
     if (UseFastL3Lookup) {
       ARMEmitter::ForwardLabel l_Miss;
-      ARMEmitter::ForwardLabel l_Done;
+      ARMEmitter::BackwardLabel l_Done {};
 
       const uint32_t PreserveSRAMask = GetPreserveAllSRAMask();
 
@@ -388,6 +388,7 @@ void Dispatcher::EmitDispatcher() {
       (void)Bind(&l_Done);
       FastLookupInterruptFaultAddress = EmitSignalGuardExit();
       br(TMP1);
+      FastLookupInterruptFaultEnd = GetCursorAddress<uint64_t>();
 
       (void)Bind(&l_Miss);
       // Fast L3 miss: Spill remaining GPRs, PF/AF, FPRs, and disable AFP bits in FPCR before CompileBlock.
@@ -2859,6 +2860,7 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
     .ThreadStopHandlerAddress = ThreadStopHandlerAddress,
 
     .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
+    .FastLookupInterruptFaultEnd = FastLookupInterruptFaultEnd,
 
     // SRA information.
     .SRAGPRCount = GPRCount,

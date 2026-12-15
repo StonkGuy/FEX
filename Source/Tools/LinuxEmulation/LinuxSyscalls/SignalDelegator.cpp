@@ -392,9 +392,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     }
   }
 
-  if (Config.FastLookupInterruptFaultAddress && ArchHelpers::Context::GetPc(ucontext) == Config.FastLookupInterruptFaultAddress) {
-    // Faulted on the deferred-signal check after a fast L3 lookup hit: non-PreserveAll static registers
-    // and flags remain live in host registers and must be spilled before StoreThreadState snapshots GuestState.
+  if (IsAddressInFastLookupExit(ArchHelpers::Context::GetPc(ucontext))) {
+    // Faulted on the deferred-signal check (or trailing br) on Dispatcher's fast L3 lookup exit:
+    // non-PreserveAll static registers and flags remain live in host registers and must be spilled before StoreThreadState.
     SpillSRA(Thread, ucontext, 0);
   }
 
@@ -618,17 +618,23 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
   auto Frame = Thread->CurrentFrame;
 
   if (SignalReason == SignalEvent::Pause) {
+    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+    const bool InFastExit = IsAddressInFastLookupExit(OldPC);
+    if (InFastExit) {
+      SpillSRA(Thread, ucontext, 0);
+    }
+
     // Store our thread state so we can come back to this
     StoreThreadState(Thread, Signal, ucontext);
 
-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
-      // We are in jit, SRA must be spilled
+    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || InFastExit) {
+      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
     } else {
       // We are in non-jit, SRA is already spilled
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)), "Signals in dispatcher have unsynchronized "
-                                                                                        "context");
+      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(OldPC), "Signals in dispatcher have unsynchronized "
+                                                        "context");
 #endif
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddress);
     }
@@ -653,15 +659,16 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
     // Our ref counting doesn't matter anymore
     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
 
+    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
     // Set the new PC
-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
-      // We are in jit, SRA must be spilled
+    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC)) {
+      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddressSpillSRA);
     } else {
       // We are in non-jit, SRA is already spilled
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)), "Signals in dispatcher have unsynchronized "
-                                                                                        "context");
+      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(OldPC), "Signals in dispatcher have unsynchronized "
+                                                        "context");
 #endif
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddress);
     }

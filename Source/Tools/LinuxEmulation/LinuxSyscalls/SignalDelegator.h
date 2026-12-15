@@ -242,6 +242,11 @@ private:
     return Address >= Config.DispatcherBegin && Address < Config.DispatcherEnd;
   }
 
+  bool IsAddressInFastLookupExit(uint64_t Address) const {
+    return Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
+           Address < Config.FastLookupInterruptFaultEnd;
+  }
+
   /*
    * Signal frames on 32-bit architecture needs to match exactly how the kernel generates the frame.
    * This is because large parts of the signal frame definition is part of the UAPI.
