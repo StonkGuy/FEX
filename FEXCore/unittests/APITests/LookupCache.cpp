@@ -72,8 +72,10 @@ struct LookupCacheTestFixture {
 
   bool HasL1Entry(uint64_t GuestAddress, uintptr_t ExpectedHost = 0) const {
     const auto Mask = Cache()->GetScaledL1PointerMask() >> 4;
+    const auto ExpectedIndex = (GuestAddress ^ (GuestAddress >> 13)) & Mask;
+    REQUIRE(Cache()->L1Index(GuestAddress) == ExpectedIndex);
     const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
-    const auto& Entry = L1[GuestAddress & Mask];
+    const auto& Entry = L1[ExpectedIndex];
     if (Entry.GuestCode != GuestAddress) {
       return false;
     }
@@ -99,8 +101,8 @@ struct LookupCacheTestFixture {
   // Add a mapping and populate both L1 and L2 (by triggering an L1 collision then looking up through L3).
   void InsertAndCacheInL1L2(uint64_t GuestAddress, std::span<const uint64_t> CodePages, uintptr_t HostAddress) {
     Cache()->AddBlockMapping(Thread, GuestAddress, CodePages, reinterpret_cast<void*>(HostAddress));
-    // Evict GuestAddress from L1 using an address aliasing to the same L1 slot across all L1 sizes (MAX_L1_ENTRIES = 1 << 20).
-    const uint64_t CollidingAddress = GuestAddress ^ (1ULL << 20);
+    // Evict GuestAddress from L1 using an address aliasing to the same (Addr ^ (Addr >> 13)) & Mask slot across all L1 sizes.
+    const uint64_t CollidingAddress = GuestAddress ^ (1ULL << 33);
     const std::array<uint64_t, 1> CollidingPages {CollidingAddress & ~0xFFFULL};
     Cache()->AddBlockMapping(Thread, CollidingAddress, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
     REQUIRE(Cache()->FindBlock(Thread, GuestAddress) == HostAddress);
@@ -224,4 +226,35 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
     Cache()->UpdateDynamicL1Stats(Thread, 0x3000ULL + i * 16, 0x500000ULL + i * 16);
   }
   CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+}
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - L1Index hash avoids 8KiB alignment aliasing") {
+  // Addresses separated by 8 KiB (MIN_L1_ENTRIES = 8192) previously all aliased to slot 0.
+  // With (Addr ^ (Addr >> 13)) & Mask, all 16 map to distinct L1 slots simultaneously.
+  constexpr uint64_t BaseGuest = 0x10000ULL;
+  for (size_t i = 0; i < 16; ++i) {
+    const uint64_t Guest = BaseGuest + i * 0x2000ULL;
+    const std::array<uint64_t, 1> Pages {Guest & ~0xFFFULL};
+    Cache()->AddBlockMapping(Thread, Guest, Pages, reinterpret_cast<void*>(0x600000ULL + i * 0x100));
+  }
+
+  for (size_t i = 0; i < 16; ++i) {
+    const uint64_t Guest = BaseGuest + i * 0x2000ULL;
+    const uintptr_t ExpectedHost = 0x600000ULL + i * 0x100;
+    CHECK(HasL1Entry(Guest, ExpectedHost));
+    CHECK(Cache()->FindBlock(Thread, Guest) == ExpectedHost);
+  }
+
+  // Verify hash identity and non-aliasing at 1<<13 vs aliasing at 1<<33.
+  CHECK(Cache()->L1Index(BaseGuest) != Cache()->L1Index(BaseGuest ^ (1ULL << 13)));
+  CHECK(Cache()->L1Index(BaseGuest) == Cache()->L1Index(BaseGuest ^ (1ULL << 33)));
+
+  // Range invalidation clears the matching L1 entries via L1Index.
+  CHECK(Cache()->InvalidateCacheRange(BaseGuest, 0x2000ULL * 4));
+  for (size_t i = 0; i < 4; ++i) {
+    CHECK_FALSE(HasL1Entry(BaseGuest + i * 0x2000ULL));
+  }
+  for (size_t i = 4; i < 16; ++i) {
+    CHECK(HasL1Entry(BaseGuest + i * 0x2000ULL, 0x600000ULL + i * 0x100));
+  }
 }
