@@ -111,6 +111,17 @@ static u64 slen(const char* s) {
   return n;
 }
 static void out(const char* s) { sc3(SYS_write, 1, (i64)s, (i64)slen(s)); }
+static void out_hex(u64 v) {
+  char buf[19];
+  buf[0] = '0';
+  buf[1] = 'x';
+  for (int i = 0; i < 16; ++i) {
+    u64 d = (v >> ((15 - i) * 4)) & 0xfU;
+    buf[2 + i] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+  }
+  buf[18] = 0;
+  out(buf);
+}
 static int failures;
 static void check(int ok, const char* what) {
   out(ok ? "PASS: " : "FAIL: ");
@@ -171,16 +182,33 @@ static void sleep_us(i64 us) {
 
 static int read_kernel_sigblk(u64* out_mask) {
   char buf[4096];
-  i64 fd = sc3(SYS_open, (i64)"/proc/self/status", 0, 0);
+  i64 fd;
+  do {
+    fd = sc3(SYS_open, (i64)"/proc/self/status", 0, 0);
+  } while (fd == -4);
   if (fd < 0) {
-    return -1;
+    return (int)fd;
   }
-  i64 n = sc3(SYS_read, fd, (i64)buf, sizeof(buf) - 1);
+  u64 total = 0;
+  while (total < sizeof(buf) - 1) {
+    i64 n = sc3(SYS_read, fd, (i64)(buf + total), (i64)(sizeof(buf) - 1 - total));
+    if (n == -4) {
+      continue;
+    }
+    if (n < 0) {
+      sc1(SYS_close, fd);
+      return (int)n;
+    }
+    if (n == 0) {
+      break;
+    }
+    total += (u64)n;
+  }
   sc1(SYS_close, fd);
-  if (n <= 0) {
+  if (total == 0) {
     return -1;
   }
-  buf[n] = 0;
+  buf[total] = 0;
   const char key[] = "SigBlk:";
   for (char* p = buf; *p;) {
     char* eol = p;
@@ -687,12 +715,30 @@ static void test_signal_fastpaths(void) {
       setmask(SIG_SETMASK, 0);
       u64 g1 = getmask();
       u64 kb = 0;
-      if (read_kernel_sigblk(&kb) == 0) {
+      int rc = read_kernel_sigblk(&kb);
+      if (rc == 0) {
         u64 g2 = getmask();
         if (g1 == g2 && (g1 & BIT(SIGUSR2)) != (kb & BIT(SIGUSR2))) {
+          out("FAIL-DETAIL test6 i=");
+          out_hex((u64)i);
+          out(" rc=");
+          out_hex((u64)(i64)rc);
+          out(" kb=");
+          out_hex(kb);
+          out("\n");
           desync = 1;
           break;
         }
+      } else {
+        out("FAIL-DETAIL test6 i=");
+        out_hex((u64)i);
+        out(" rc=");
+        out_hex((u64)(i64)rc);
+        out(" kb=");
+        out_hex(kb);
+        out("\n");
+        desync = 1;
+        break;
       }
     }
     __atomic_store_n(&blast_stop, 1, __ATOMIC_RELEASE);
@@ -725,15 +771,36 @@ static void test_signal_fastpaths(void) {
     while (!__atomic_load_n(&blast_started, __ATOMIC_ACQUIRE)) {
       sleep_us(50);
     }
-    for (int i = 0; i < 400; ++i) {
+    for (int i = 0; i < 2000; ++i) {
       raise_self(SIGUSR2);
       setmask(SIG_BLOCK, BIT(SIGUSR2));
       u64 kb = 0;
-      if (read_kernel_sigblk(&kb) != 0 || (kb & BIT(SIGUSR2)) == 0) {
+      int rc = read_kernel_sigblk(&kb);
+      if (rc != 0 || (kb & BIT(SIGUSR2)) == 0) {
+        out("FAIL-DETAIL test7(block) i=");
+        out_hex((u64)i);
+        out(" rc=");
+        out_hex((u64)(i64)rc);
+        out(" kb=");
+        out_hex(kb);
+        out("\n");
         sigill_desync = 1;
         break;
       }
       setmask(SIG_UNBLOCK, BIT(SIGUSR2));
+      kb = 0;
+      rc = read_kernel_sigblk(&kb);
+      if (rc != 0 || (kb & BIT(SIGUSR2)) != 0) {
+        out("FAIL-DETAIL test7(unblock) i=");
+        out_hex((u64)i);
+        out(" rc=");
+        out_hex((u64)(i64)rc);
+        out(" kb=");
+        out_hex(kb);
+        out("\n");
+        sigill_desync = 1;
+        break;
+      }
     }
     __atomic_store_n(&blast_stop, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&blast_done, __ATOMIC_ACQUIRE)) {
