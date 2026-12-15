@@ -62,6 +62,7 @@ sigreturn-syscallinfo sigreturn_syscallinfo_test PASS -
 sigsys-redirect     sigsys_redirect_test        PASS FEX_NEEDSSECCOMP=1
 sud-native-retry    sud_native_retry_test       PASS -
 pop-fault           pop_fault_test              FAIL -
+push-pop-fault      push_pop_fault_test         PASS -
 '
 
 echo "$TESTS" | while read -r name bin expect envs; do

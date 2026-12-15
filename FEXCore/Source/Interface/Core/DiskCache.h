@@ -260,7 +260,8 @@ namespace DiskCache {
   // change that alters codegen; reset it to 1 on a rebase onto a new upstream version.
   // Revision 1 (eac-2611, on upstream 43): the eac-2610 series rebased onto FEX-2611.1 (POPF flags, IRET NT #GP,
   // MOV to and from FS/GS in 64-bit mode, instructions longer than 15 bytes raise #GP(0), ...).
-  static constexpr uint16_t FormatVersion = 0x8000 | (1 << 8) | 43;
+  // Revision 2: stop coalescing OP_PUSH/OP_POP across OP_GUESTOPCODE boundaries.
+  static constexpr uint16_t FormatVersion = 0x8000 | (2 << 8) | 43;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

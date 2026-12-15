@@ -63,7 +63,7 @@ public:
     : CPUID {CPUID} {}
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
-  bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp);
+  bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool CrossedGuestOpcode);
 
 private:
   RegisterClassData Classes[IR::NumClasses];
@@ -480,31 +480,35 @@ static bool IsZero(const IROp_Header* IROp) {
   return IROp->Op == OP_CONSTANT && IROp->C<IROp_Constant>()->Constant == 0;
 }
 
-bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
+bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool CrossedGuestOpcode) {
   auto LastOp = IR->GetOp<IROp_Header>(LastNode);
 
   if (IROp->Op == OP_PUSH && LastOp->Op == OP_PUSH) {
-    auto SP = PhysicalRegister(CodeNode);
-    auto Push = IR->GetOp<IROp_Push>(CodeNode);
-    auto LastPush = IR->GetOp<IROp_Push>(LastNode);
+    if (!CrossedGuestOpcode) {
+      auto SP = PhysicalRegister(CodeNode);
+      auto Push = IR->GetOp<IROp_Push>(CodeNode);
+      auto LastPush = IR->GetOp<IROp_Push>(LastNode);
 
-    if (LastOp->Size == IROp->Size && LastPush->ValueSize == Push->ValueSize && SP == PhysicalRegister(LastNode) &&
-        SP == PhysicalRegister(IROp->Args[1]) && SP == PhysicalRegister(LastOp->Args[1]) && SP != PhysicalRegister(IROp->Args[0]) &&
-        SP != PhysicalRegister(LastOp->Args[0]) && Push->ValueSize >= OpSize::i32Bit) {
+      if (LastOp->Size == IROp->Size && LastPush->ValueSize == Push->ValueSize && SP == PhysicalRegister(LastNode) &&
+          SP == PhysicalRegister(IROp->Args[1]) && SP == PhysicalRegister(LastOp->Args[1]) && SP != PhysicalRegister(IROp->Args[0]) &&
+          SP != PhysicalRegister(LastOp->Args[0]) && Push->ValueSize >= OpSize::i32Bit) {
 
-      IREmit->SetWriteCursorBefore(LastNode);
-      IREmit->_PushTwo(IROp->Size, Push->ValueSize, IROp->Args[0], LastOp->Args[0], IROp->Args[1]);
-      IREmit->RemovePostRA(CodeNode);
-      return true;
+        IREmit->SetWriteCursorBefore(LastNode);
+        IREmit->_PushTwo(IROp->Size, Push->ValueSize, IROp->Args[0], LastOp->Args[0], IROp->Args[1]);
+        IREmit->RemovePostRA(CodeNode);
+        return true;
+      }
     }
   } else if (IROp->Op == OP_POP) {
-    auto SP = PhysicalRegister(IROp->Args[0]);
+    if (!CrossedGuestOpcode) {
+      auto SP = PhysicalRegister(IROp->Args[0]);
 
-    if (LastOp->Op == OP_POP && LastOp->Size == IROp->Size && IROp->Size >= OpSize::i32Bit && SP == PhysicalRegister(LastOp->Args[0])) {
-      IREmit->SetWriteCursorBefore(LastNode);
-      IREmit->_PopTwo(IROp->Size, IROp->Args[0], LastOp->Args[1], IROp->Args[1]);
-      IREmit->RemovePostRA(CodeNode);
-      return true;
+      if (LastOp->Op == OP_POP && LastOp->Size == IROp->Size && IROp->Size >= OpSize::i32Bit && SP == PhysicalRegister(LastOp->Args[0])) {
+        IREmit->SetWriteCursorBefore(LastNode);
+        IREmit->_PopTwo(IROp->Size, IROp->Args[0], LastOp->Args[1], IROp->Args[1]);
+        IREmit->RemovePostRA(CodeNode);
+        return true;
+      }
     }
   } else if ((IROp->Op == OP_DIV || IROp->Op == OP_UDIV) && IROp->Size >= OpSize::i32Bit) {
     // If Upper came from a sign/zero extension, we only need a 64-bit division.
@@ -658,6 +662,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
     // Last nontrivial instruction, for merging as we go.
     Ref LastNode = nullptr;
+    bool CrossedGuestOpcode = false;
 
     // Forward pass: Assign registers, spilling & optimizing as we go.
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
@@ -667,6 +672,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // Since we'd be doing this check anyway for merging, do the check now so
       // we can skip the rest of the logic too.
       if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_INLINECONSTANT) {
+        if (IROp->Op == OP_GUESTOPCODE) {
+          CrossedGuestOpcode = true;
+        }
         continue;
       }
 
@@ -766,12 +774,13 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       if (IsTrivial(CodeNode, IROp)) {
         // Delete instructions that only exist for RA
         IREmit->RemovePostRA(CodeNode);
-      } else if (LastNode && TryPostRAMerge(LastNode, CodeNode, IROp)) {
+      } else if (LastNode && TryPostRAMerge(LastNode, CodeNode, IROp, CrossedGuestOpcode)) {
         // Merge adjacent instructions
         IREmit->RemovePostRA(LastNode);
         LastNode = nullptr;
       } else {
         LastNode = CodeNode;
+        CrossedGuestOpcode = false;
       }
     }
 
