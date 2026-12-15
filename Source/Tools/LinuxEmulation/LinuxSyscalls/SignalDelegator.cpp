@@ -118,9 +118,11 @@ void SignalDelegator::RegisterHostSignalHandler(int Signal, HostSignalDelegatorF
   FrontendRegisterHostSignalHandler(Signal, Required);
 }
 
-void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask) {
+void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP) {
 #ifdef ARCHITECTURE_arm64
-  Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
+  if (RestoreRIP) {
+    Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
+  }
 
   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
     const uint8_t SRAIdxMap = Config.SRAGPRMapping[i];
@@ -393,9 +395,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   }
 
   if (IsAddressInFastLookupExit(ArchHelpers::Context::GetPc(ucontext))) {
-    // Faulted on the deferred-signal check (or trailing br) on Dispatcher's fast L3 lookup exit:
-    // non-PreserveAll static registers and flags remain live in host registers and must be spilled before StoreThreadState.
-    SpillSRA(Thread, ucontext, 0);
+    // Faulted or trapped in Dispatcher's fast L3 lookup exit ([l_Done, br) or l_Miss trailing b(&l_Done)).
+    // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
+    // and synchronous faults/traps here have live SRA registers and State.rip already holds the target guest RIP.
+    SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
   }
 
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
@@ -619,16 +622,12 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
 
   if (SignalReason == SignalEvent::Pause) {
     const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
-    const bool InFastExit = IsAddressInFastLookupExit(OldPC);
-    if (InFastExit) {
-      SpillSRA(Thread, ucontext, 0);
-    }
 
     // Store our thread state so we can come back to this
     StoreThreadState(Thread, Signal, ucontext);
 
-    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || InFastExit) {
-      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
+    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC)) {
+      // We are in jit (or fast L3 lookup exit where SRA is live); let ThreadPauseHandlerAddressSpillSRA spill once.
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
     } else {
       // We are in non-jit, SRA is already spilled

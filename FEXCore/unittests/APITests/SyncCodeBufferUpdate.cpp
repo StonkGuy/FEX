@@ -159,15 +159,22 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated
     SharedA->AddBlockMapping(GuestRIP, Pages, reinterpret_cast<void*>(0xCAFE0000ULL), lk);
   }
 
+  Thread2->CurrentFrame->State.InlineJITBlockHeader = 0xDEADBEEF0000ULL;
+  Thread2->CurrentFrame->State.rip = GuestRIP;
+
+  Thread1->CurrentFrame->State.InlineJITBlockHeader = 0xCAFEBABE0000ULL;
   Thread1->CPUBackend->ClearCache();
+  CHECK(Thread1->CurrentFrame->State.InlineJITBlockHeader == 0);
   REQUIRE(Thread1->LookupCache->Shared != SharedA);
   REQUIRE(Thread2->LookupCache->Shared == SharedA);
   REQUIRE_FALSE(WeakBufferA.expired());
 
   // LookupExistingBlockFast must sync Thread2 to Buffer B before L3 lookup,
-  // releasing Buffer A and returning 0 instead of Buffer A's stale entry.
+  // clear Thread2's stale InlineJITBlockHeader into Buffer A, release Buffer A, and return 0.
   CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread2->CurrentFrame, GuestRIP) == 0);
   CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
   CHECK(WeakBufferA.expired());
+  CHECK(Thread2->CurrentFrame->State.InlineJITBlockHeader == 0);
+  CHECK(CTX->RestoreRIPFromHostPC(Thread2, 0x1234ULL) == GuestRIP);
   CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
 }

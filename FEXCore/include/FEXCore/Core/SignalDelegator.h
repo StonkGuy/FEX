@@ -46,10 +46,11 @@ struct SignalDelegatorConfig {
   uint64_t ThreadStopHandlerAddressSpillSRA;
   uint64_t ThreadStopHandlerAddress {};
 
-  // InterruptFaultPage store PC and exclusive end (covering trailing br) on Dispatcher's fast L3 lookup exit,
-  // where non-clobbered SRA registers remain live.
+  // Inclusive start (l_Done) and exclusive end (after trailing br(TMP1)) of Dispatcher's fast L3 lookup exit,
+  // plus the miss-path branch back to l_Done, where all SRA registers remain live.
   uint64_t FastLookupInterruptFaultAddress {};
   uint64_t FastLookupInterruptFaultEnd {};
+  uint64_t FastLookupMissBranchAddress {};
 
   // SRA information.
   uint16_t SRAGPRCount;

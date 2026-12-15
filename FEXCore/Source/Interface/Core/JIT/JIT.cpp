@@ -683,6 +683,7 @@ void Arm64JITCore::ClearCache() {
   auto PrevCodeBuffer = CurrentCodeBuffer;
   auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
 
+  ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
   auto CodeBuffer = AcquireNewSharedCodeBuffer();
   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
 }

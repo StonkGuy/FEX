@@ -386,7 +386,8 @@ void Dispatcher::EmitDispatcher() {
       });
 
       (void)Bind(&l_Done);
-      FastLookupInterruptFaultAddress = EmitSignalGuardExit();
+      FastLookupInterruptFaultAddress = GetCursorAddress<uint64_t>();
+      (void)EmitSignalGuardExit();
       br(TMP1);
       FastLookupInterruptFaultEnd = GetCursorAddress<uint64_t>();
 
@@ -421,6 +422,7 @@ void Dispatcher::EmitDispatcher() {
       }
 
       FillStaticRegs();
+      FastLookupMissBranchAddress = GetCursorAddress<uint64_t>();
       (void)b(&l_Done);
     } else
 #endif
@@ -2861,6 +2863,7 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
 
     .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
     .FastLookupInterruptFaultEnd = FastLookupInterruptFaultEnd,
+    .FastLookupMissBranchAddress = FastLookupMissBranchAddress,
 
     // SRA information.
     .SRAGPRCount = GPRCount,
