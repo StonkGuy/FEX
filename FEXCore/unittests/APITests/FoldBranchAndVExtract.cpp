@@ -787,7 +787,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
         FEXCore::IR::Ref ZExtVal {};
         auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
           ZExtVal = MakeZExtProducer(Src, Kind);
-          Emit->_SubNZCV(CmpSize, ZExtVal, Emit->_InlineConstant(0));
+          Emit->_SubNZCV(CmpSize, ZExtVal, Emit->Constant(0));
         });
         auto View = Emit->ViewIR();
         auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
@@ -841,7 +841,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
       FEXCore::IR::Ref ZExtVal {};
       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::ULE, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
         ZExtVal = MakeZExtProducer(Src, 5);
-        Emit->_SubNZCV(FEXCore::IR::OpSize::i16Bit, ZExtVal, Emit->_InlineConstant(0));
+        Emit->_SubNZCV(FEXCore::IR::OpSize::i16Bit, ZExtVal, Emit->Constant(0));
       });
       auto View = Emit->ViewIR();
       auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
@@ -856,7 +856,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
       IRBufferGuard Guard(Emit);
       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::UGT, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
         auto Masked = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(0x40));
-        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Masked, Emit->_InlineConstant(0));
+        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Masked, Emit->Constant(0));
       });
       auto View = Emit->ViewIR();
       auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
@@ -874,7 +874,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
         auto Val = Emit->_LoadMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i16Bit, Src, Emit->Invalid(), FEXCore::IR::OpSize::i8Bit,
                                   FEXCore::IR::MemOffsetType::SXTX, 1);
-        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Val, Emit->_InlineConstant(0));
+        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Val, Emit->Constant(0));
       });
       auto View = Emit->ViewIR();
       CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
@@ -885,7 +885,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
       IRBufferGuard Guard(Emit);
       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
         auto Val = Emit->_Bfe(FEXCore::IR::OpSize::i32Bit, Width, Lsb, Src);
-        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Val, Emit->_InlineConstant(0));
+        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Val, Emit->Constant(0));
       });
       auto View = Emit->ViewIR();
       CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
@@ -896,7 +896,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
       IRBufferGuard Guard(Emit);
       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
         auto Val = Emit->_And(FEXCore::IR::OpSize::i64Bit, Src, Emit->Constant(Mask));
-        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Val, Emit->_InlineConstant(0));
+        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Val, Emit->Constant(0));
       });
       auto View = Emit->ViewIR();
       CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
@@ -908,12 +908,12 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
     auto IRHeader = Emit->_IRHeader(Emit->Invalid(), kTestEntryRIP, 0, 1, 0, 0);
     auto EntryBlock = Emit->CreateCodeNode(true, 0);
     IRHeader.first->Blocks = Emit->WrapNode(EntryBlock);
+    Emit->SetCurrentCodeBlock(EntryBlock);
 
     auto LoopBody = Emit->CreateNewCodeBlockAtEnd();
     auto LoopLatch = Emit->CreateNewCodeBlockAtEnd();
     auto ExitBlock = Emit->CreateNewCodeBlockAtEnd();
 
-    Emit->SetCurrentCodeBlock(EntryBlock);
     auto Src = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
     Emit->_Jump(LoopBody);
 
@@ -930,6 +930,8 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
     Emit->SetFalseJumpTarget(LoopJump, LoopBody);
 
     Emit->SetCurrentCodeBlock(ExitBlock);
+    Emit->_InvalidateFlags((1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC) |
+                           (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC));
     Emit->_ExitFunction(FEXCore::IR::OpSize::i64Bit, Emit->_InlineConstant(kTestEntryRIP + 4), FEXCore::IR::BranchHint::None,
                         Emit->Invalid(), Emit->Invalid());
 
