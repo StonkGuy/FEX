@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <catch2/catch_test_macros.hpp>
 
-#include "Interface/Context/Context.h"
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/JIT/DebugData.h"
@@ -78,7 +77,6 @@ struct FoldBranchTestFixture {
     CTX->SetSyscallHandler(&SyscallHandler);
     REQUIRE(CTX->InitCore());
 
-    CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
     Thread = CTX->CreateThread(nullptr);
     REQUIRE(Thread != nullptr);
   }
@@ -94,7 +92,6 @@ struct FoldBranchTestFixture {
   FEXCore::SignalDelegator SignalDelegator {};
   TestSyscallHandler SyscallHandler {};
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
-  FEXCore::Context::ContextImpl* CTXImpl {};
   FEXCore::Core::InternalThreadState* Thread {};
 };
 
@@ -120,7 +117,7 @@ void VerifyUseCounts(FEXCore::IR::IRListView View) {
     }
   }
 
-  for (uint32_t i = 0; i < Count; ++i) {
+  for (uint32_t i = 1; i < Count; ++i) {
     auto [Node, IROp] = View.at(FEXCore::IR::NodeID {i})();
     if (IROp->Op != FEXCore::IR::OP_CODEBLOCK && IROp->Op != FEXCore::IR::OP_IRHEADER) {
       INFO("Node %" << i << " (" << FEXCore::IR::GetName(IROp->Op) << ")");
@@ -211,7 +208,7 @@ template<typename BuilderFn>
 auto RunDFEAndValidate(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass Cond, BuilderFn&& Builder,
                        bool SuccessorClobbersNZCV = true) {
   auto Built = BuildBranchIR(Emit, Cond, std::forward<BuilderFn>(Builder), SuccessorClobbersNZCV);
-  FEXCore::IR::CreateDeadFlagCalculationElimination()->Run(Emit);
+  FEXCore::IR::CreateDeadFlagCalculationEliminination()->Run(Emit);
   FEXCore::IR::Validation::CreateIRValidation()->Run(Emit);
   VerifyUseCounts(Emit->ViewIR());
   return Built;
