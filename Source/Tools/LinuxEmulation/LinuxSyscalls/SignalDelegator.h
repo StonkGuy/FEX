@@ -204,6 +204,8 @@ private:
   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType UnalignedHandlerType {FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier};
 
   std::array<SignalHandler, MAX_SIGNALS + 1> HostHandlers {};
+  std::atomic<uint64_t> RequiredSignalsMask {0};
+  static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
   FEX::VDSO::VDSOEntrypoints VDSOPointers {};
 
@@ -211,6 +213,8 @@ private:
   std::mutex GuestDelegatorMutex;
   bool SupportsAVX;
   bool SupportsSVE256;
+
+  void UpdateRequiredSignalsMask(int Signal, bool Required);
 
   // Called from the thunk handler to handle the signal
   void HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext);
