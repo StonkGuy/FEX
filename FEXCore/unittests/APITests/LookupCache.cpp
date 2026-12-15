@@ -233,7 +233,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   const std::array<uint64_t, 1> Pages {0x90000ULL};
 
   // Uncached block misses cleanly and leaves DeferredSignalRefCount balanced.
-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == 0);
   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
 
   // Populate only Shared L3 (bypassing thread-local L1/L2).
@@ -244,7 +244,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   REQUIRE_FALSE(HasL1Entry(GuestAddr));
 
   // First L3 lookup populates L1/L2 and CachedCodePages.
-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
   CHECK(HasL1Entry(GuestAddr, HostAddr));
   CHECK(HasL2Entry(GuestAddr, HostAddr));
   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
@@ -255,13 +255,13 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr));
 
-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
   CHECK(HasL1Entry(GuestAddr, HostAddr));
 
   // Invalidate L1/L2 and Shared L3; LookupExistingBlockFast must miss again.
   CHECK(Cache()->InvalidateCacheRange(0x90000ULL, 0x1000ULL));
   CHECK(Cache()->Shared->InvalidateRange(0x90000ULL, 0x1000ULL));
-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == 0);
 }
 
 TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit threshold overflow") {

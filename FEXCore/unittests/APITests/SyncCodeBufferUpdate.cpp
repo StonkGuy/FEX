@@ -166,7 +166,7 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated
 
   // LookupExistingBlockFast must sync Thread2 to Buffer B before L3 lookup,
   // releasing Buffer A and returning 0 instead of Buffer A's stale entry.
-  CHECK(CTXImpl->LookupExistingBlockFast(Thread2->CurrentFrame, GuestRIP) == 0);
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread2->CurrentFrame, GuestRIP) == 0);
   CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
   CHECK(WeakBufferA.expired());
   CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);

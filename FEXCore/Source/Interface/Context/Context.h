@@ -432,7 +432,8 @@ public:
   };
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
-  FEXCORE_PRESERVE_ALL_ATTR uintptr_t LookupExistingBlockFast(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  static FEXCORE_PRESERVE_ALL_ATTR uintptr_t LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
+                                                                     uint64_t GuestRIP);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 

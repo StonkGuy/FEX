@@ -770,8 +770,7 @@ void Dispatcher::EmitDispatcher() {
 #if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
   if (UseFastL3Lookup) {
     (void)Bind(&l_LookupExistingBlockFast);
-    FEXCore::Utils::MemberFunctionToPointerCast PMFLookupExistingBlockFast(&FEXCore::Context::ContextImpl::LookupExistingBlockFast);
-    dc64(PMFLookupExistingBlockFast.GetConvertedPointer());
+    dc64(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::LookupExistingBlockFast));
   }
 #endif
 
