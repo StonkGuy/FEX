@@ -12,9 +12,15 @@
 #endif
 
 namespace FEXCore::CPU {
-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+#ifndef _WIN32
+// Linux maps anonymous memory demand-paged, so starting at MAX_CODE_SIZE avoids
+// 16->32->64->128 MiB recompile storms without extra RSS. Windows VirtualAlloc commits eagerly.
+static constexpr size_t INITIAL_CODE_SIZE = MAX_CODE_SIZE;
+#else
+static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+#endif
 
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {
@@ -56,7 +62,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size) {
 #ifndef _WIN32
   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -81,32 +87,52 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
 
-  Latest = Buffer;
-
   OnCodeBufferAllocated(Buffer);
+
+  Latest = Buffer;
+  Generation.fetch_add(1, std::memory_order_release);
 
   return Buffer;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest(uint64_t& OutGeneration) {
+  std::lock_guard lk(Lock);
   if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+    AllocateNewLocked(INITIAL_CODE_SIZE);
   }
+  OutGeneration = Generation.load(std::memory_order_relaxed);
   return Latest;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+  uint64_t UnusedGeneration {};
+  return GetLatest(UnusedGeneration);
+}
+
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedPrev,
+                                                                           uint64_t* OutGeneration) {
+  std::lock_guard lk(Lock);
+  fextl::shared_ptr<CodeBuffer> Buffer;
   if (!Latest) {
     // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    Buffer = AllocateNewLocked(INITIAL_CODE_SIZE);
+  } else if (ExpectedPrev && Latest != ExpectedPrev) {
+    // Another thread already rotated past ExpectedPrev; return the newer buffer instead of allocating another.
+    Buffer = Latest;
+  } else {
+    auto NewCodeBufferSize = Latest->TotalAllocationSize();
+    NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+    Buffer = AllocateNewLocked(NewCodeBufferSize);
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
-  return AllocateNew(NewCodeBufferSize);
+  if (OutGeneration) {
+    *OutGeneration = Generation.load(std::memory_order_relaxed);
+  }
+  return Buffer;
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MAX_CODE_SIZE);
+  std::lock_guard lk(Lock);
+  return AllocateNewLocked(MAX_CODE_SIZE);
 }
 } // namespace FEXCore::CPU

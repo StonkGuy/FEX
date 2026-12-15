@@ -12,8 +12,10 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace FEXCore {
 struct GuestToHostMap;
@@ -114,13 +116,21 @@ public:
   SharedCodeBufferManager();
   virtual ~SharedCodeBufferManager() = default;
 
+  // Returns the monotonic generation counter bumped whenever Latest changes.
+  uint64_t GetGeneration() const {
+    return Generation.load(std::memory_order_acquire);
+  }
+
   // Get the CodeBuffer that was most recently allocated.
   // This is the only CodeBuffer that data may be written to.
   fextl::shared_ptr<CodeBuffer> GetLatest();
+  fextl::shared_ptr<CodeBuffer> GetLatest(uint64_t& OutGeneration);
 
   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+  // If ExpectedPrev is non-null and Latest has already rotated past ExpectedPrev, returns the existing Latest.
   // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
+  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedPrev = nullptr,
+                                                      uint64_t* OutGeneration = nullptr);
 
   // Allocate a new CodeBuffer with maximum internal size.
   // Subsequent calls to GetLatest will point to the returned buffer.
@@ -129,9 +139,11 @@ public:
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
 private:
+  std::mutex Lock;
   fextl::shared_ptr<CodeBuffer> Latest;
+  std::atomic<uint64_t> Generation {0};
 
-  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size);
 
   bool NameJITBuffers {true};
 };
