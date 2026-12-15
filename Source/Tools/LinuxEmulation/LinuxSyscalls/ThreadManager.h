@@ -82,9 +82,12 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     FEX::HLE::GuestSAMask CurrentSignalMask {};
     // Cached host kernel signal mask for eliding no-op rt_sigprocmask syscalls
     uint64_t CurrentHostSignalMask {};
+    // Pre-trap host kernel signal mask saved across QueueSynchronousTrapSignal until HandleDispatcherGuestSignal consumes it.
+    uint64_t TrapSavedHostMask {};
     bool CurrentHostSignalMaskValid {};
     bool PendingSigSuspendRestore {};
     bool HostReturnMaskInvalid {};
+    bool HasTrapSavedHostMask {};
     // Deferred signal frame base index whose Top.SigMask must be overridden when DeferGuard exits.
     size_t DeferredHostMaskOverrideBase {std::numeric_limits<size_t>::max()};
     // The mask prior to a suspend

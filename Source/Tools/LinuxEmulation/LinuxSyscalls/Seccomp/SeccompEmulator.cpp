@@ -341,12 +341,7 @@ void SeccompEmulator::QueueTrapSignal(FEX::HLE::ThreadStateObject* Thread, int C
   Info.si_syscall = SyscallNumber;
   Info.si_arch = Arch;
 
-  Thread->SeccompTrapRIP = PostSyscallRIP;
-
-  // Linux raises the trap with force_sig_info(): a SIGSYS the thread blocks or ignores is reset to SIG_DFL and
-  // unblocked, so the process dies from it rather than continuing with the signal pending.
-  SignalDelegation->PrepareForcedGuestSignal(Thread, SIGSYS);
-  SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSYS, &Info, true);
+  SignalDelegation->QueueSynchronousTrapSignal(Thread, SIGSYS, &Info, PostSyscallRIP);
 }
 
 void SeccompEmulator::ForceExitSignal(FEX::HLE::ThreadStateObject* Thread, int Signal) {
@@ -513,7 +508,7 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
     QueueTrapSignal(Thread, 1 /* SYS_SECCOMP */, DataMasked, PostSyscallRIP, Args->Argument[0], Arch);
 
     // A trapped syscall is never executed: the kernel skips it after syscall_rollback(), which leaves the syscall number
-    // in RAX. Normally the guest handler has already run inside QueueSignal and its rt_sigreturn does not come back here;
+    // in RAX. Normally the guest handler has already run inside QueueSynchronousTrapSignal and its rt_sigreturn does not come back here;
     // this return covers a SIGSYS that could not be delivered synchronously (a signal-deferring section).
     return {true, Args->Argument[0]};
   }

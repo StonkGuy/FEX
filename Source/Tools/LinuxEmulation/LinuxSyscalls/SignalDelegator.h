@@ -109,6 +109,10 @@ public:
   void UninstallHostHandler(int Signal);
   void QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* info, bool IgnoreMask);
 
+  // Prepare and synchronously queue a forced trap signal (e.g. SIGSYS for SECCOMP_RET_TRAP or SYS_USER_DISPATCH)
+  // while masking non-required asynchronous signals so they cannot preempt SeccompTrapRIP / frame setup.
+  void QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Thread, int Signal, siginfo_t* Info, uint64_t PostSyscallRIP);
+
   // Prepare a signal that Linux forces on the current thread (force_sig_info_to_task() with HANDLER_CURRENT, e.g. the
   // SIGSYS of a SECCOMP_RET_TRAP): when the guest blocks or ignores it, its disposition is reset to SIG_DFL and it is
   // unblocked, so the default action is taken instead of the signal staying pending or being dropped.
