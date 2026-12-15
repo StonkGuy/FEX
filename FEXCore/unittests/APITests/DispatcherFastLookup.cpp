@@ -14,11 +14,13 @@
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <optional>
+
+#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
 #include <sys/mman.h>
 
 namespace {
@@ -164,7 +166,6 @@ constexpr uint32_t EFLAGS_CHECK_MASK = (1U << FEXCore::X86State::RFLAG_CF_RAW_LO
                                        (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC);
 } // namespace
 
-#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
 TEST_CASE("Dispatcher - Fast L3 exit SignalDelegatorConfig covers guard exit and miss branch") {
   DispatcherFastLookupFixture Fixture(true);
   const auto& Cfg = Fixture.SignalDelegator.GetConfig();
@@ -197,8 +198,8 @@ TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserv
   Region.Ptr[0x2002] = 0xF4;
   Region.Ptr[0x102000] = 0xC3;
 
-  std::array<uint64_t, 64> CallRet1 {};
-  std::array<uint64_t, 64> CallRet2 {};
+  alignas(16) std::array<uint64_t, 64> CallRet1 {};
+  alignas(16) std::array<uint64_t, 64> CallRet2 {};
   auto* Thread1 = Fixture.CreateInitializedThread(CallRet1, StackTop);
   auto* Thread2 = Fixture.CreateInitializedThread(CallRet2, StackTop - 0x1000);
 
@@ -295,8 +296,8 @@ TEST_CASE("Dispatcher - NoBlock x32 miss backward branch and fast L3 hit preserv
   Region.Ptr[0x1001] = 0xE0;
   Region.Ptr[0x101000] = 0xF4;
 
-  std::array<uint64_t, 64> CallRet1 {};
-  std::array<uint64_t, 64> CallRet2 {};
+  alignas(16) std::array<uint64_t, 64> CallRet1 {};
+  alignas(16) std::array<uint64_t, 64> CallRet2 {};
   auto* Thread1 = Fixture.CreateInitializedThread(CallRet1, StackTop);
   auto* Thread2 = Fixture.CreateInitializedThread(CallRet2, StackTop - 0x1000);
 

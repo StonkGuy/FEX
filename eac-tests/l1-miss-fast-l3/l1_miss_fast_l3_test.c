@@ -314,9 +314,10 @@ __asm__(
   ".balign 16\n"
   ".globl clone_thread_tid\n"
   "clone_thread_tid:\n"
-  "  mov %rdx, %r9\n"    // fn
-  "  mov %rcx, %r11\n"   // arg
-  "  mov %r8, %r10\n"    // ctid
+  "  sub $16, %rsi\n"
+  "  mov %rcx, (%rsi)\n"   // arg at [newsp + 0]
+  "  mov %rdx, 8(%rsi)\n"  // fn at [newsp + 8]
+  "  mov %r8, %r10\n"      // ctid
   "  xor %edx, %edx\n"
   "  xor %r8d, %r8d\n"
   "  mov $56, %eax\n"
@@ -324,8 +325,9 @@ __asm__(
   "  test %rax, %rax\n"
   "  jnz 1f\n"
   "  xor %ebp, %ebp\n"
-  "  mov %r11, %rdi\n"
-  "  call *%r9\n"
+  "  pop %rdi\n"
+  "  pop %rax\n"
+  "  call *%rax\n"
   "  mov $60, %eax\n"
   "  xor %edi, %edi\n"
   "  syscall\n"
@@ -339,8 +341,8 @@ static void install(int sig, void* h) {
 
 static int verify_probe(void* stubA, void* stubB, const char* label) {
   u64 eflags = 0;
-  u64 gprs[16] = {};
-  u128 xmms[16] = {};
+  u64 gprs[16];
+  u128 xmms[16];
   probe_fast_l3_pair(stubA, stubB, &eflags, gprs, xmms);
 
   if ((eflags & 0x8d5ULL) != 0x855ULL) {
@@ -405,7 +407,7 @@ static void child_worker(void* raw) {
   __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
 }
 
-void _start(void) {
+__attribute__((used)) static void entry_c(void) {
   u64 map_len = 0x210000ULL;
   u8* region = (u8*)sc6(SYS_mmap, 0, (i64)map_len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if ((i64)region < 0) {
@@ -461,38 +463,46 @@ void _start(void) {
   // 3. Multi-threaded L1-miss fast-L3 execution under concurrent tgkill SIGUSR1 + munmap invalidation.
   install(SIGUSR1, (void*)husr1_tramp);
   u8* cstack = (u8*)sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  u32 ctid = 1;
-  struct child_args args = {stubA, stubB, 0, 0, 0};
-  u64 clone_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
-  i64 cr = clone_thread_tid(clone_flags, cstack + 65536, child_worker, &args, &ctid);
-  check(cr > 0, "clone_worker_started");
+  check((i64)cstack > 0, "mmap_child_stack");
+  if ((i64)cstack > 0) {
+    u32 ctid = 1;
+    struct child_args args = {stubA, stubB, 0, 0, 0};
+    u64 clone_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    i64 cr = clone_thread_tid(clone_flags, cstack + 65536, child_worker, &args, &ctid);
+    check(cr > 0, "clone_worker_started");
+    if (cr > 0) {
+      while (__atomic_load_n(&args.tid, __ATOMIC_ACQUIRE) == 0) {
+      }
+      i64 pid = sc1(SYS_getpid, 0);
+      while (__atomic_load_n(&args.done, __ATOMIC_ACQUIRE) == 0) {
+        u32 tid = __atomic_load_n(&args.tid, __ATOMIC_ACQUIRE);
+        (void)sc4(SYS_tgkill, pid, (i64)tid, SIGUSR1, 0);
+        // Repeatedly map/exec/munmap a scratch page to contend CodeInvalidationMutex and InvalidateRange.
+        u8* scratch = (u8*)sc6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if ((i64)scratch > 0) {
+          scratch[0] = 0xC3;
+          ((void (*)(void))scratch)();
+          (void)sc3(SYS_munmap, (i64)scratch, 4096, 0);
+        }
+        struct timespec ts = {0, 20000};
+        (void)sc3(SYS_nanosleep, (i64)&ts, 0, 0);
+      }
+      while (__atomic_load_n(&ctid, __ATOMIC_ACQUIRE) != 0) {
+        (void)sc4(SYS_futex, (i64)&ctid, FUTEX_WAIT, (i64)ctid, 0);
+      }
 
-  while (__atomic_load_n(&args.tid, __ATOMIC_ACQUIRE) == 0) {
-  }
-  i64 pid = sc1(SYS_getpid, 0);
-  while (__atomic_load_n(&args.done, __ATOMIC_ACQUIRE) == 0) {
-    u32 tid = __atomic_load_n(&args.tid, __ATOMIC_ACQUIRE);
-    (void)sc4(SYS_tgkill, pid, (i64)tid, SIGUSR1, 0);
-    // Repeatedly map/exec/munmap a scratch page to contend CodeInvalidationMutex and InvalidateRange.
-    u8* scratch = (u8*)sc6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((i64)scratch > 0) {
-      scratch[0] = 0xC3;
-      ((void (*)(void))scratch)();
-      (void)sc3(SYS_munmap, (i64)scratch, 4096, 0);
+      check(args.ok == 1, "child_fast_l3_under_tgkill_and_invalidation");
+      check(__atomic_load_n(&sigusr1_count, __ATOMIC_RELAXED) > 0, "child_received_sigusr1");
     }
-    struct timespec ts = {0, 20000};
-    (void)sc3(SYS_nanosleep, (i64)&ts, 0, 0);
-  }
-  while (__atomic_load_n(&ctid, __ATOMIC_ACQUIRE) != 0) {
-    (void)sc4(SYS_futex, (i64)&ctid, FUTEX_WAIT, (i64)ctid, 0);
-  }
 
-  check(args.ok == 1, "child_fast_l3_under_tgkill_and_invalidation");
-  check(__atomic_load_n(&sigusr1_count, __ATOMIC_RELAXED) > 0, "child_received_sigusr1");
-
-  (void)sc3(SYS_munmap, (i64)cstack, 65536, 0);
+    (void)sc3(SYS_munmap, (i64)cstack, 65536, 0);
+  }
   (void)sc3(SYS_munmap, (i64)region, (i64)map_len, 0);
 
   out(failures == 0 ? "RESULT: PASS\n" : "RESULT: FAIL\n");
   sc1(SYS_exit_group, failures ? 1 : 0);
+}
+
+__attribute__((naked, used)) void _start(void) {
+  __asm__ volatile("and $-16, %rsp\n call entry_c\n");
 }

@@ -346,12 +346,15 @@ namespace CPU {
   }
 
   FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
+    if (!HasCodeBufferUpdate()) {
+      return false;
+    }
+    // CheckCodeBufferUpdate may replace and release CurrentCodeBuffer; clear any stale block header pointer first.
+    ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
     if (auto Prev = CheckCodeBufferUpdate()) {
       if (ThreadState->CallRetStackBase) {
         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
       }
-      // Prev may be freed once SignalHandlerRefCounter == 0; clear any stale header pointer into it.
-      ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
       auto lk = ThreadState->LookupCache->AcquireWriteLock();
       ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
       return true;
