@@ -10,7 +10,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 33067
+    "BinaryCacheVersion": 33323
   },
   "Instructions": {
     "Block1": {
@@ -8572,7 +8572,8 @@
         "str s2, [x7, #832]",
         "str s5, [x7, #960]",
         "mov x8, x9",
-        "ldp w9, w20, [x8], #8",
+        "ldr w9, [x8], #4",
+        "ldr w20, [x8], #4",
         "ldrb w21, [x28, #1051]",
         "ldrb w22, [x28, #1202]",
         "mov w23, #0x8",
@@ -8583,7 +8584,7 @@
         "strb w21, [x28, #1202]"
       ],
       "x86InstructionCount": 809,
-      "ExpectedInstructionCount": 7755
+      "ExpectedInstructionCount": 7756
     }
   }
 }

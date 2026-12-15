@@ -13,12 +13,12 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 33067
+    "BinaryCacheVersion": 33323
   },
   "Instructions": {
     "The Sims 1 hot block": {
       "x86InstructionCount": 47,
-      "ExpectedInstructionCount": 97,
+      "ExpectedInstructionCount": 98,
       "Comment": [
         "Hottest in-game block from The Sims 1, Legacy Collection",
         "Consumed 6.13% of a CPU core on Oryon-1",
@@ -93,7 +93,8 @@
         "stlur w4, [x9, #-4]",
         "ldapur w5, [x9, #8]",
         "nop",
-        "stp w10, w6, [x8, #-8]!",
+        "str w6, [x8, #-4]!",
+        "str w10, [x8, #-4]!",
         "ldapur w10, [x9, #24]",
         "nop",
         "str w11, [x8, #-4]!",

@@ -10,7 +10,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 33067
+    "BinaryCacheVersion": 33323
   },
   "Instructions": {
     "Block1": {
@@ -21873,7 +21873,7 @@
     },
     "Block8": {
       "x86InstructionCount": 231,
-      "ExpectedInstructionCount": 1963,
+      "ExpectedInstructionCount": 1965,
       "x86Insts": [
         "fadd dword [esp + 0x40]",
         "lea edx,[ecx + ecx*0x2]",
@@ -24051,8 +24051,10 @@
         "ldr x30, [sp], #16",
         "fmov s8, s0",
         "str s8, [x15, #12]",
-        "ldp w11, w10, [x8], #8",
-        "ldp w9, w6, [x8], #8",
+        "ldr w11, [x8], #4",
+        "ldr w10, [x8], #4",
+        "ldr w9, [x8], #4",
+        "ldr w6, [x8], #4",
         "mvn w27, w8",
         "adds w26, w8, #0x74 (116)",
         "cfinv",
@@ -24075,7 +24077,7 @@
     },
     "Block9": {
       "x86InstructionCount": 222,
-      "ExpectedInstructionCount": 1957,
+      "ExpectedInstructionCount": 1959,
       "x86Insts": [
         "fadd dword [esp + 0x40]",
         "lea edx,[ecx + ecx*0x2]",
@@ -26238,8 +26240,10 @@
         "ldr x30, [sp], #16",
         "fmov s8, s0",
         "str s8, [x15, #12]",
-        "ldp w11, w10, [x8], #8",
-        "ldp w9, w6, [x8], #8",
+        "ldr w11, [x8], #4",
+        "ldr w10, [x8], #4",
+        "ldr w9, [x8], #4",
+        "ldr w6, [x8], #4",
         "mvn w27, w8",
         "adds w26, w8, #0x74 (116)",
         "cfinv",

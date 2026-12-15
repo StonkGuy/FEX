@@ -10,7 +10,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 33067
+    "BinaryCacheVersion": 33323
   },
   "Instructions": {
     "Block1": {
@@ -17539,7 +17539,7 @@
     },
     "Block4": {
       "x86InstructionCount": 2050,
-      "ExpectedInstructionCount": 36,
+      "ExpectedInstructionCount": 37,
       "x86Insts": [
         "fldz",
         "push 0x0",
@@ -19602,7 +19602,8 @@
         "movk w21, #0x100, lsl #16",
         "str w21, [x8, #-4]!",
         "mov w21, #0x37",
-        "stp w7, w21, [x8, #-8]!",
+        "str w21, [x8, #-4]!",
+        "str w7, [x8, #-4]!",
         "str x30, [sp, #-16]!",
         "mov v0.16b, v2.16b",
         "ldr x0, [x28, #1480]",
