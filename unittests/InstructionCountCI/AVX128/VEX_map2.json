@@ -13,7 +13,7 @@
       "I8MM",
       "DOTPROD"
     ],
-    "BinaryCacheVersion": 33067
+    "BinaryCacheVersion": 33579
   },
   "Instructions": {
     "vpshufb xmm0, xmm1, xmm2": {
