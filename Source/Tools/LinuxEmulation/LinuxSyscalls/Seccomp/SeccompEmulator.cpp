@@ -356,7 +356,8 @@ SeccompEmulator::ExecuteSyscallUserDispatch(FEXCore::Core::CpuStateFrame* Frame,
   // Linux's syscall_user_dispatch(), for the instruction pointer the syscall returns to.
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
   const auto& SUD = Thread->SyscallUserDispatch;
-  const uint64_t PostSyscallRIP = Thread->Thread->CTX->RestoreRIPFromHostPC(Frame->Thread, JITPC) + 2;
+  // OpcodeDispatcher::SyscallOp stores the syscall instruction RIP into Frame->State.rip prior to _Syscall().
+  const uint64_t PostSyscallRIP = Frame->State.rip + 2;
 
   if (PostSyscallRIP - SUD.Offset < SUD.Length) {
     return {false, 0};
@@ -389,9 +390,9 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
     // Seccomp not installed. Allow it.
     return {false, 0};
   }
-  // Reconstruct the RIP from the JITPC.
+  // OpcodeDispatcher::SyscallOp stores the syscall instruction RIP into Frame->State.rip prior to _Syscall().
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  const uint64_t RIP = Thread->Thread->CTX->RestoreRIPFromHostPC(Frame->Thread, JITPC);
+  const uint64_t RIP = Frame->State.rip;
 
   // Linux reports a seccomp trap for the instruction *after* the syscall: a SECCOMP_RET_TRAP handler is entered with
   // RIP and si_call_addr just past the `syscall` (or `int 0x80`), and rt_sigreturn resumes the guest there with the
