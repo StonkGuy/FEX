@@ -219,6 +219,8 @@ private:
   bool SupportsSVE256;
 
   void UpdateRequiredSignalsMask(int Signal, bool Required);
+  void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry,
+                                  bool UseSignalMaskFix);
 
   // Called from the thunk handler to handle the signal
   void HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext);
