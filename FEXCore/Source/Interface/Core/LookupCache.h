@@ -348,8 +348,10 @@ public:
     return (Address ^ (Address >> 13)) & L1PointerMask;
   }
 
+  friend class FEXCore::Context::ContextImpl;
+
   // Use standard AAPCS64 here; LookupExistingBlockFast provides the preserve_all boundary for JIT callers.
-  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  __attribute__((noinline)) uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try L1, no lock needed (GuestCode == 0 is the empty/invalidated sentinel).
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (Address != 0 && L1Entry.GuestCode == Address) {

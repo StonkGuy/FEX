@@ -38,6 +38,16 @@
 #endif
 #endif
 
+#if defined(__has_attribute)
+#if __has_attribute(no_stack_protector)
+#define FEXCORE_NO_STACK_PROTECTOR_ATTR __attribute__((no_stack_protector))
+#else
+#define FEXCORE_NO_STACK_PROTECTOR_ATTR
+#endif
+#else
+#define FEXCORE_NO_STACK_PROTECTOR_ATTR
+#endif
+
 // Like offsetof but for array members with a dynamic element index
 #define ARRAY_OFFSETOF(Type, ArrayMember, Index) (offsetof(Type, ArrayMember) + sizeof(Type::ArrayMember[0]) * (Index))
 

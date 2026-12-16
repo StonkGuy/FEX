@@ -905,26 +905,167 @@ static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* Syscal
   SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
 }
 
-// Note: Called under preserve_all ABI without resetting host FPCR (AH/FIZ/NEP remain active).
-// Keep this function and its uncontended path free of FP/SIMD operations sensitive to host FPCR.
-FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
-                                                                         uint64_t GuestRIP) {
+namespace {
+enum LookupColdFlags : uint32_t {
+  COLD_WAKE_INVAL = 1U << 0,
+  COLD_WAKE_SHARED = 1U << 1,
+  COLD_UPDATE_L1_STATS = 1U << 2,
+  COLD_DO_LOOKUP = 1U << 3,
+};
+
+struct ScopedHostFPCR {
+  uint64_t SavedFPCR {};
+  ScopedHostFPCR() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile("mrs %0, fpcr" : "=r"(SavedFPCR));
+    if (SavedFPCR != 0) {
+      __asm__ volatile("msr fpcr, xzr" ::: "memory");
+    }
+#endif
+  }
+  ~ScopedHostFPCR() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (SavedFPCR != 0) {
+      __asm__ volatile("msr fpcr, %0" :: "r"(SavedFPCR) : "memory");
+    }
+#endif
+  }
+};
+
+__attribute__((noinline)) uintptr_t LookupExistingBlockColdImpl(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
+                                                                 uint64_t GuestRIP, uintptr_t CandidateHost, uint32_t ColdFlags) {
+  ScopedHostFPCR FPCRGuard;
+  auto* Thread = Frame->Thread;
+  auto* Cache = Thread->LookupCache.get();
+
+  if (ColdFlags & COLD_WAKE_SHARED) {
+    Cache->Shared->Lock.WakeWaitingWriter();
+  }
+  if (ColdFlags & COLD_WAKE_INVAL) {
+    CTX->CodeInvalidationMutex.WakeWaitingWriter();
+  }
+
+  if (ColdFlags & COLD_UPDATE_L1_STATS) {
+    Cache->UpdateDynamicL1StatsSlow(Thread, GuestRIP, CandidateHost);
+  }
+
+  if (ColdFlags & COLD_DO_LOOKUP) {
+    if constexpr (ContextImpl::BLOCK_DEBUGGING) {
+      if (CTX->BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
+        return 0;
+      }
+    }
+
+    auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
+    Thread->CPUBackend->SyncCodeBufferUpdate();
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  return CandidateHost;
+}
+
+// Preserve-all boundary wrapper: must remain a single tail/direct call with no locals so Clang 21
+// keeps the CSR save/restore frame at exactly 464 bytes (max SP offset +456 < 512).
+FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR __attribute__((noinline)) uintptr_t
+LookupExistingBlockColdTail(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uintptr_t CandidateHost,
+                            uint32_t ColdFlags) {
+  return LookupExistingBlockColdImpl(CTX, Frame, GuestRIP, CandidateHost, ColdFlags);
+}
+} // namespace
+
+// Zero-spill preserve_all fast path entered from Dispatcher::NoBlock after L1 and L2 missed.
+// Dispatcher::NoBlock already holds DeferredSignalRefCount >= 1.
+// Do NOT add [[unlikely]] on non-trivial branches (triggers Clang 21 HotColdSplitting spills) or direct calls to AAPCS64 helpers.
+FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR uintptr_t
+ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
   if constexpr (BLOCK_DEBUGGING) {
     if (CTX->BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
       return 0;
     }
   }
 
-  auto Thread = Frame->Thread;
+  if (GuestRIP == 0 || !CTX->CodeInvalidationMutex.TryLockSharedFast()) {
+    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP);
+  }
 
-  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets looked up or compiled.
-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
+  auto* Thread = Frame->Thread;
+  if (Thread->CPUBackend->HasCodeBufferUpdate()) {
+    const uint32_t WakeFlags = COLD_DO_LOOKUP | (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U);
+    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
+  }
 
-  // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
-  Thread->CPUBackend->SyncCodeBufferUpdate();
+  auto* Shared = Thread->LookupCache->Shared;
+  if (!Shared->Lock.TryLockSharedFast()) {
+    const uint32_t WakeFlags = COLD_DO_LOOKUP | (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U);
+    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
+  }
 
-  // Pure-integer L1/L2/L3 lookup (Dispatcher checks L1/L2 before falling through here).
-  return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  uintptr_t Host = 0;
+  {
+    const auto* Slots = Shared->FastL3Data;
+    const size_t Mask = Shared->FastL3Mask;
+    if (Slots) {
+      size_t Idx = LookupCache::GuestToHostMap::FastL3Hash(GuestRIP) & Mask;
+      size_t Rem = Mask + 1;
+      do {
+        const auto& Slot = Slots[Idx];
+        const uintptr_t SlotHost = Slot.HostCode;
+        if (SlotHost == 0) {
+          break;
+        }
+        if (Slot.GuestAddr == GuestRIP) {
+          Host = SlotHost;
+          break;
+        }
+        Idx = (Idx + 1) & Mask;
+      } while (--Rem != 0);
+    }
+  }
+
+  uint32_t WakeFlags = Frame->Thread->LookupCache->Shared->Lock.TryUnlockSharedNoWake() ? COLD_WAKE_SHARED : 0U;
+  if (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake()) {
+    WakeFlags |= COLD_WAKE_INVAL;
+  }
+
+  if (Host == 0) {
+    if (WakeFlags != 0) {
+      return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
+    }
+    return 0;
+  }
+
+  // Reload Cache after probe loop so no pointer stays live across FastL3 probing.
+  auto* Cache = Frame->Thread->LookupCache.get();
+  const auto& Known = Cache->KnownCachedBlocks[LookupCache::KnownBlockIndex(GuestRIP)];
+  if (Known.GuestCode != GuestRIP || Known.HostCode != Host) {
+    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
+  }
+
+  auto& L1Entry = reinterpret_cast<LookupCache::LookupCacheEntry*>(Cache->L1Pointer)[Cache->L1Index(GuestRIP)];
+  L1Entry.GuestCode = GuestRIP;
+  L1Entry.HostCode = Host;
+
+  if (!Cache->DisableL2Cache()) {
+    const size_t PageIndex = (GuestRIP & (Cache->VirtualMemSize - 1)) >> 12;
+    const size_t PageOffset = GuestRIP & 0x0FFF;
+    const auto* Pointers = reinterpret_cast<const uintptr_t*>(Cache->PagePointer);
+    const uintptr_t LocalPagePointer = Pointers[PageIndex];
+    if (!LocalPagePointer) {
+      return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
+    }
+    auto* BlockPointers = reinterpret_cast<LookupCache::LookupCacheEntry*>(LocalPagePointer);
+    BlockPointers[PageOffset].GuestCode = GuestRIP;
+    BlockPointers[PageOffset].HostCode = Host;
+  }
+
+  uint32_t ExitFlags = WakeFlags;
+  if (Cache->DynamicL1Cache() && (++Cache->L2L3CacheHits & 0x3FF) == 0) {
+    ExitFlags |= COLD_UPDATE_L1_STATS;
+  }
+  if (ExitFlags != 0) {
+    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, Host, ExitFlags);
+  }
+  return Host;
 }
 
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {

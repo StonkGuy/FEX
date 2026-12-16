@@ -173,7 +173,7 @@ namespace CPU {
     SharedCodeBufferManager& SharedCodeBuffers;
 
   private:
-    FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) bool SyncCodeBufferUpdateSlow();
+    __attribute__((noinline)) bool SyncCodeBufferUpdateSlow();
     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
   };
 

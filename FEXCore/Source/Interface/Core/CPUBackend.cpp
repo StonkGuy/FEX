@@ -345,7 +345,7 @@ namespace CPU {
     return nullptr;
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
+  bool CPUBackend::SyncCodeBufferUpdateSlow() {
     if (!HasCodeBufferUpdate()) {
       return false;
     }

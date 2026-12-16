@@ -226,6 +226,36 @@ public:
     return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
   }
 
+  // Bounded 4-iteration non-blocking shared lock for zero-spill preserve_all callers.
+  bool TryLockSharedFast() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+    for (unsigned i = 0; i < 4; ++i) {
+      if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
+        return false;
+      }
+      const uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+      if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
+        return false;
+      }
+      if (AtomicFutex.compare_exchange_weak(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Unlocks shared lock without calling into cold wake helper; returns true iff caller must call WakeWaitingWriter().
+  [[nodiscard]] bool TryUnlockSharedNoWake() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    const uint32_t Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT, std::memory_order_acq_rel) - READ_OWNER_INCREMENT;
+    return (Desired & WRITE_WAITER_COUNT_MASK) != 0 && (Desired & READ_OWNER_COUNT_MASK) == 0;
+  }
+
+  __attribute__((noinline)) void WakeWaitingWriter() {
+    FutexWakeWriter();
+  }
+
 #if !defined(_WIN32)
   // Initialize the internal mutex object to its default initializer state.
   // Should only ever be used in the child process when a Linux fork() has occured.
@@ -235,9 +265,7 @@ public:
 #endif
 
 private:
-  // Cold shared-lock paths isolated with preserve_all + noinline so preserve_all callers
-  // (e.g. LookupExistingBlockFast) avoid prologue/epilogue FPR/GPR spills on the uncontended path.
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void lock_shared_slow() {
+  __attribute__((noinline)) void lock_shared_slow() {
     // Try a quick WFE read-lock.
     if (Attempt_WFE_ReadLock()) {
       return;
@@ -282,16 +310,16 @@ private:
     }
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void unlock_shared_wake() {
+  __attribute__((noinline)) void unlock_shared_wake() {
     FutexWakeWriter();
   }
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportReadOwnerOverflow() {
+  __attribute__((noinline)) void ReportReadOwnerOverflow() {
     LOGMAN_THROW_A_FMT(false, "Overflow in read-owners!");
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportInvalidReadUnlock(uint32_t Expected) {
+  __attribute__((noinline)) void ReportInvalidReadUnlock(uint32_t Expected) {
     LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
     LOGMAN_THROW_A_FMT((Expected & READ_OWNER_COUNT_MASK) != 0, "Trying to read-unlock something not read-locked!");
   }
