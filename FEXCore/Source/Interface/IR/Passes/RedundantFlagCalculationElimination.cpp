@@ -161,7 +161,7 @@ private:
   unsigned FlagsForCondClassType(CondClass Cond);
   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
   bool IsFlagPreservingOp(IROp_Header* Op);
-  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, uint32_t FlagsOut);
   CondClass X86ToArmFloatCond(CondClass X86);
   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
@@ -534,13 +534,13 @@ struct BitTestMatch {
   uint32_t Bit;
 };
 
-static std::optional<BitTestMatch> MatchSingleBitMask(IRListView& CurrentIR, const IROp_Header* Op, OpSize MaxSize) {
+static std::optional<BitTestMatch> MatchSingleBitMask(IRListView& CurrentIR, const IROp_Header* Op, OpSize EffectiveOpSize, OpSize MaxSize) {
   auto Match = MatchRegConst(CurrentIR, Op, /*Commutative=*/true);
   if (!Match) {
     return std::nullopt;
   }
 
-  const uint64_t Masked = Match->Const & MaskForSize(Op->Size) & MaskForSize(MaxSize);
+  const uint64_t Masked = Match->Const & MaskForSize(EffectiveOpSize) & MaskForSize(MaxSize);
   if (!std::has_single_bit(Masked)) {
     return std::nullopt;
   }
@@ -669,7 +669,8 @@ bool DeadFlagCalculationEliminination::IsFlagPreservingOp(IROp_Header* Op) {
   }
 }
 
-void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
+void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode,
+                                                  uint32_t FlagsOut) {
   // Skip past flag-preserving stores/metadata -- they don't read or modify NZCV.
   auto SkipFlagPreservingBack = [&](Ref Node) {
     auto PrevWrap = Node->Header.Previous;
@@ -681,6 +682,69 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 
   Ref PrevNode = SkipFlagPreservingBack(CodeNode);
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevNode);
+  if (Prev->Op == OP_RMIFNZCV) {
+    const auto* Rmif = Prev->C<IR::IROp_RmifNZCV>();
+    if ((FlagsOut & Rmif->Mask) != 0) {
+      return;
+    }
+
+    struct RmifCondInfo {
+      uint32_t FlagMask;
+      uint32_t FlagIndex;
+      bool BranchIfSet;
+    };
+
+    const auto Info = [&]() -> std::optional<RmifCondInfo> {
+      switch (Op->Cond) {
+      case CondClass::MI: return RmifCondInfo {FLAG_N, 3, true};
+      case CondClass::PL: return RmifCondInfo {FLAG_N, 3, false};
+      case CondClass::EQ: return RmifCondInfo {FLAG_Z, 2, true};
+      case CondClass::NEQ: return RmifCondInfo {FLAG_Z, 2, false};
+      case CondClass::UGE: return RmifCondInfo {FLAG_C, 1, true};
+      case CondClass::ULT: return RmifCondInfo {FLAG_C, 1, false};
+      case CondClass::VS: return RmifCondInfo {FLAG_V, 0, true};
+      case CondClass::VC: return RmifCondInfo {FLAG_V, 0, false};
+      default: return std::nullopt;
+      }
+    }();
+
+    if (!Info || (Rmif->Mask & Info->FlagMask) == 0) {
+      return;
+    }
+
+    const uint32_t Bit = (Info->FlagIndex + Rmif->Rotate) & 63U;
+    bool Invert = false;
+    Ref SrcNode = CurrentIR.GetNode(Rmif->Src);
+    auto* SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
+
+    Ref DeadXorNode = nullptr;
+    if (SrcOp->Op == OP_XOR && SrcNode->GetUses() == 1 && SrcOp->Size >= OpSize::i8Bit && SrcOp->Size <= OpSize::i64Bit &&
+        Bit < OpSizeAsBits(SrcOp->Size)) {
+      if (auto Match = MatchRegConst(CurrentIR, SrcOp, /*Commutative=*/true)) {
+        Invert = ((Match->Const & MaskForSize(SrcOp->Size)) & (1ULL << Bit)) != 0;
+        DeadXorNode = SrcNode;
+        SrcNode = Match->RegNode;
+        SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
+      }
+    }
+
+    if (!IsGPRNode(SrcOp)) {
+      return;
+    }
+
+    const CondClass BitCond = (Info->BranchIfSet ^ Invert) ? CondClass::TSTNZ : CondClass::TSTZ;
+    FoldToBitBranch(IREmit, CodeNode, Op, SrcNode, Bit, BitCond);
+    RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+    if (DeadXorNode) {
+      RemoveWithDeadConstArgs(IREmit, CurrentIR, DeadXorNode);
+    }
+    return;
+  }
+
+  if ((FlagsOut & FLAG_NZCV) != 0) {
+    return;
+  }
+
   if (Prev->Op == OP_AXFLAG) {
     // Pattern match a branch fed by AXFLAG.
     CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
@@ -707,20 +771,27 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     }
   }
 
-  if (Prev->Op == OP_SUBNZCV) {
+  if (Prev->Op == OP_SUBNZCV || Prev->Op == OP_ADDNZCV) {
     if (Prev->Size < OpSize::i8Bit || Prev->Size > OpSize::i64Bit) {
       return;
     }
 
-    auto Match = MatchRegConst(CurrentIR, Prev, /*Commutative=*/false);
+    const bool IsAdd = Prev->Op == OP_ADDNZCV;
+    auto Match = MatchRegConst(CurrentIR, Prev, /*Commutative=*/IsAdd);
     if (!Match || (Match->Const & MaskForSize(Prev->Size)) != 0) {
       return;
     }
 
-    if (auto ZeroCond = ZeroBranchCond(Op->Cond)) {
+    // SubNZCV(x, 0) sets C = 1 so ULE == EQ and UGT == NEQ; AddNZCV(x, 0) clears C = 0 so only EQ/NEQ test Z == 1/0.
+    const std::optional<CondClass> ZeroCond =
+      IsAdd ? ((Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) ? std::optional<CondClass>(Op->Cond) : std::nullopt)
+            : ZeroBranchCond(Op->Cond);
+    if (ZeroCond) {
       auto* Src0Op = CurrentIR.GetOp<IR::IROp_Header>(Match->RegNode);
       if (Src0Op->Op == OP_AND && Match->RegNode->GetUses() == 1 && Src0Op->Size >= OpSize::i8Bit && Src0Op->Size <= OpSize::i64Bit) {
-        if (auto BitMatch = MatchSingleBitMask(CurrentIR, Src0Op, Prev->Size)) {
+        // Sub-32-bit OP_AND is lowered as 32-bit `and` on AArch64 without truncating upper bits of the result or immediate.
+        const OpSize EffectiveAndSize = std::max(Src0Op->Size, OpSize::i32Bit);
+        if (auto BitMatch = MatchSingleBitMask(CurrentIR, Src0Op, EffectiveAndSize, Prev->Size)) {
           FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(*ZeroCond));
           RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
           RemoveWithDeadConstArgs(IREmit, CurrentIR, Match->RegNode);
@@ -737,7 +808,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     }
 
     if (auto BitCond = SignBitCond(Op->Cond)) {
-      // Subtracting 0 never overflows (V == 0), so N == (N ^ V) == sign bit.
+      // Adding or subtracting 0 never overflows (V == 0), so N == (N ^ V) == sign bit.
       const uint32_t SignBit = OpSizeAsBits(Prev->Size) - 1;
       FoldToBitBranch(IREmit, CodeNode, Op, Match->RegNode, SignBit, *BitCond);
       RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
@@ -764,7 +835,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         }
       }
 
-      if (auto BitMatch = MatchSingleBitMask(CurrentIR, Prev, Prev->Size)) {
+      if (auto BitMatch = MatchSingleBitMask(CurrentIR, Prev, Prev->Size, Prev->Size)) {
         FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(Op->Cond));
         RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
         return;
@@ -803,37 +874,29 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     return;
   }
 
-  if (Prev->Op == OP_RMIFNZCV) {
-    const auto* Rmif = Prev->C<IR::IROp_RmifNZCV>();
-    if (Rmif->Mask != FLAG_C || !(Op->Cond == CondClass::UGE || Op->Cond == CondClass::ULT)) {
+  if (Prev->Op == OP_SETSMALLNZV) {
+    if (Prev->Size != OpSize::i8Bit && Prev->Size != OpSize::i16Bit) {
       return;
     }
 
-    const uint32_t Bit = (1U + Rmif->Rotate) & 63U;
-    bool Invert = false;
-    Ref SrcNode = CurrentIR.GetNode(Rmif->Src);
-    auto* SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
-
-    Ref DeadXorNode = nullptr;
-    if (SrcOp->Op == OP_XOR && SrcNode->GetUses() == 1 && SrcOp->Size >= OpSize::i8Bit && SrcOp->Size <= OpSize::i64Bit &&
-        Bit < OpSizeAsBits(SrcOp->Size)) {
-      if (auto Match = MatchRegConst(CurrentIR, SrcOp, /*Commutative=*/true)) {
-        Invert = ((Match->Const & MaskForSize(SrcOp->Size)) & (1ULL << Bit)) != 0;
-        DeadXorNode = SrcNode;
-        SrcNode = Match->RegNode;
-        SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
-      }
-    }
-
-    if (!IsGPRNode(SrcOp)) {
+    Ref SrcNode = CurrentIR.GetNode(Prev->Args[0]);
+    if (!IsGPRNode(CurrentIR.GetOp<IR::IROp_Header>(SrcNode))) {
       return;
     }
 
-    const CondClass BitCond = ((Op->Cond == CondClass::UGE) ^ Invert) ? CondClass::TSTNZ : CondClass::TSTZ;
-    FoldToBitBranch(IREmit, CodeNode, Op, SrcNode, Bit, BitCond);
-    RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
-    if (DeadXorNode) {
-      RemoveWithDeadConstArgs(IREmit, CurrentIR, DeadXorNode);
+    // SETF8/SETF16 sets V = bit(size) ^ bit(size - 1), NOT V = 0: never fold SLT/SGE.
+    if (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL) {
+      const uint32_t SignBit = OpSizeAsBits(Prev->Size) - 1;
+      const CondClass BitCond = Op->Cond == CondClass::MI ? CondClass::TSTNZ : CondClass::TSTZ;
+      FoldToBitBranch(IREmit, CodeNode, Op, SrcNode, SignBit, BitCond);
+      RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+      return;
+    }
+
+    // SETF8/SETF16 leaves C untouched: only fold EQ/NEQ, never ULE/UGT.
+    if ((Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) && HasZeroUpperBits(CurrentIR, SrcNode, Prev->Size)) {
+      FoldToZeroBranch(IREmit, CodeNode, Op, SrcNode, OpSize::i32Bit, Op->Cond);
+      RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
     }
     return;
   }
@@ -1058,8 +1121,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto Op = ExitOp->CW<IR::IROp_CondJump>();
       uint32_t FlagsOut = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
 
-      if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
-        FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+      if (Op->FromNZCV) {
+        FoldBranch(IREmit, CurrentIR, Op, ExitNode, FlagsOut);
       }
     }
   }
