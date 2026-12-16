@@ -604,8 +604,8 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     // This case is common between calls and jumps as the thunk callsite can be left untouched.
     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
-    // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+    // Clean the literal-pool slot just written so other threads see the updated HostCode target.
+    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) : "memory");
 #endif
 
     uint32_t LdrInst = 0;
