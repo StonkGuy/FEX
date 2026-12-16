@@ -97,6 +97,7 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // Queue of thread local signal frames that have been deferred.
     // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+    std::atomic<FEX::HLE::SignalEvent> DeferredPauseEvent {FEX::HLE::SignalEvent::Nothing};
     fextl::vector<DeferredSignalState> DeferredSignalFrames;
   } SignalInfo {};
 

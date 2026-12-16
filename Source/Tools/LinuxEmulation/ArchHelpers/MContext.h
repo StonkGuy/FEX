@@ -21,6 +21,7 @@ namespace FEX::ArchHelpers::Context {
 enum ContextFlags : uint32_t {
   CONTEXT_FLAG_INJIT = (1U << 0),
   CONTEXT_FLAG_SYSCALLINFO_CLEARED = (1U << 1), ///< the guest handler was entered from the C++ half of a syscall: ClearedSyscallInfo is its InSyscallInfo
+  CONTEXT_FLAG_DISPATCH_EXIT = (1U << 2),       ///< interrupted at FastLookupExit / dispatcher entry: rt_sigreturn must re-dispatch via AbsoluteLoopTopAddressFillSRA
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED

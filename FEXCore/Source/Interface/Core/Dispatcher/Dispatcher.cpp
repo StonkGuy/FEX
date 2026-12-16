@@ -95,6 +95,18 @@ void Dispatcher::EmitDispatcher() {
 
   ARMEmitter::ForwardLabel CompileSingleStep;
   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
+#ifndef _WIN32
+  {
+    // Re-armed by rt_sigreturn when more deferred signals or a deferred pause remain pending.
+    constexpr size_t InterruptPageOffset =
+      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+    if constexpr (InterruptPageOffset <= 32760) {
+      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+    } else {
+      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
+    }
+  }
+#endif
 
   FillStaticRegs();
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
