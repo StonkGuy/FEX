@@ -160,7 +160,7 @@ public:
 
   void SaveTelemetry();
 
-  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask);
+  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP = true);
 
 private:
   enum DefaultBehaviourType {
@@ -244,6 +244,13 @@ private:
 
   bool IsAddressInDispatcher(uint64_t Address) const {
     return Address >= Config.DispatcherBegin && Address < Config.DispatcherEnd;
+  }
+
+  bool IsAddressInFastLookupExit(uint64_t Address) const {
+    return (Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
+            Address < Config.FastLookupInterruptFaultEnd) ||
+           (Config.FastLookupMissBranchAddress && Address >= Config.FastLookupMissBranchAddress &&
+            Address < Config.FastLookupMissBranchAddress + 4);
   }
 
   /*

@@ -28,6 +28,16 @@
 // then program behavior is undefined.
 #define FEX_UNREACHABLE __builtin_unreachable()
 
+#ifndef FEXCORE_PRESERVE_ALL_ATTR
+#ifdef FEX_PRESERVE_ALL_ATTR
+#define FEXCORE_PRESERVE_ALL_ATTR FEX_PRESERVE_ALL_ATTR
+#define FEXCORE_HAS_PRESERVE_ALL_ATTR FEX_HAS_PRESERVE_ALL_ATTR
+#else
+#define FEXCORE_PRESERVE_ALL_ATTR
+#define FEXCORE_HAS_PRESERVE_ALL_ATTR 0
+#endif
+#endif
+
 // Like offsetof but for array members with a dynamic element index
 #define ARRAY_OFFSETOF(Type, ArrayMember, Index) (offsetof(Type, ArrayMember) + sizeof(Type::ArrayMember[0]) * (Index))
 

@@ -16,6 +16,7 @@
 #endif
 #endif
 
+#include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <FEXCore/Utils/SpinWaitLock.h>
@@ -124,10 +125,119 @@ public:
 
   void lock_shared() {
     // Try an uncontended lock first.
-    if (try_lock_shared()) {
+    if (try_lock_shared()) [[likely]] {
       return;
     }
 
+    lock_shared_slow();
+  }
+
+  void unlock() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+
+    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+    uint32_t Desired {};
+    do {
+      LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) == WRITE_OWNED_BIT, "Trying to write-unlock something not write-locked!");
+      // Remove the exclusive lock bit.
+      Desired = Expected & ~WRITE_OWNED_BIT;
+
+      // If no more writers, then make sure to clear the read-waiters bit as well.
+      if ((Desired & WRITE_WAITER_COUNT_MASK) == 0) {
+        Desired &= ~READ_WAITER_BIT;
+      }
+    } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
+
+    // `Expected` has old value. Containing `READ_WAITER_BIT` which was just masked off, and also `WRITE_WAITER_COUNT_MASK`.
+    //
+    // Two paths here to be careful about dead-locking other waiters:
+    // - If there are any writers waiting, those get priority to wake.
+    // - If there are zero writers waiting, and there are read waiters then make sure to wake them all.
+    // Failure to send wake events can cause readers to "infinitely" hang! (ignoring spurious wake-up).
+    if ((Expected & WRITE_WAITER_COUNT_MASK)) {
+      // Handle write-write handoff.
+      FutexWakeWriter();
+    } else if ((Expected & READ_WAITER_BIT)) {
+      // Handle write-reader handoff.
+      FutexWakeReaders();
+    }
+  }
+
+  void unlock_shared() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+
+    uint32_t Desired {};
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+    do {
+      if ((Expected & WRITE_OWNED_BIT) == WRITE_OWNED_BIT || (Expected & READ_OWNER_COUNT_MASK) == 0) [[unlikely]] {
+        ReportInvalidReadUnlock(Expected);
+      }
+
+      // Decrement the shared counter.
+      Desired = Expected - READ_OWNER_INCREMENT;
+    } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
+#else
+    Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
+#endif
+
+    // Handle read->write handoff if there are any waiting writers, and no readers left.
+    // Only one path here but still need to be careful to not dead-lock waiting writers.
+    // - If there are waiters /but/ this is not the final unlock_shared, then don't wake writer.
+    //   - Writer would wake and immediately sleep again if we woke on every unlock_shared.
+    // - If there are waiters and this is the final unlock_shared, then wake a /single/ writer.
+    // - We ignore any reader-waiters here as they must wait their turn for writers that are waiting.
+    if ((Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0) [[unlikely]] {
+      unlock_shared_wake();
+    }
+  }
+
+  bool try_lock() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+
+    uint32_t Expected = 0;
+
+    // Try and grab the owned bit.
+    uint32_t Desired = WRITE_OWNED_BIT;
+
+    // try to CAS immediately.
+    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+  }
+
+  // Can race with other threads trying to lock shared!
+  bool try_lock_shared() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+
+    // Exclusively owned or has a list of waiting owners. Can't pass.
+    if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
+      return false;
+    }
+
+    // Try to add reader.
+    uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if ((Desired & READ_OWNER_COUNT_MASK) == 0) [[unlikely]] {
+      ReportReadOwnerOverflow();
+    }
+#endif
+
+    // Uncontended mutex check
+    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+  }
+
+#if !defined(_WIN32)
+  // Initialize the internal mutex object to its default initializer state.
+  // Should only ever be used in the child process when a Linux fork() has occured.
+  void StealAndDropActiveLocks() {
+    Futex = 0;
+  }
+#endif
+
+private:
+  // Cold shared-lock paths isolated with preserve_all + noinline so preserve_all callers
+  // (e.g. LookupExistingBlockFast) avoid prologue/epilogue FPR/GPR spills on the uncontended path.
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void lock_shared_slow() {
     // Try a quick WFE read-lock.
     if (Attempt_WFE_ReadLock()) {
       return;
@@ -172,104 +282,20 @@ public:
     }
   }
 
-  void unlock() {
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-
-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
-    uint32_t Desired {};
-    do {
-      LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) == WRITE_OWNED_BIT, "Trying to write-unlock something not write-locked!");
-      // Remove the exclusive lock bit.
-      Desired = Expected & ~WRITE_OWNED_BIT;
-
-      // If no more writers, then make sure to clear the read-waiters bit as well.
-      if ((Desired & WRITE_WAITER_COUNT_MASK) == 0) {
-        Desired &= ~READ_WAITER_BIT;
-      }
-    } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
-
-    // `Expected` has old value. Containing `READ_WAITER_BIT` which was just masked off, and also `WRITE_WAITER_COUNT_MASK`.
-    //
-    // Two paths here to be careful about dead-locking other waiters:
-    // - If there are any writers waiting, those get priority to wake.
-    // - If there are zero writers waiting, and there are read waiters then make sure to wake them all.
-    // Failure to send wake events can cause readers to "infinitely" hang! (ignoring spurious wake-up).
-    if ((Expected & WRITE_WAITER_COUNT_MASK)) {
-      // Handle write-write handoff.
-      FutexWakeWriter();
-    } else if ((Expected & READ_WAITER_BIT)) {
-      // Handle write-reader handoff.
-      FutexWakeReaders();
-    }
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void unlock_shared_wake() {
+    FutexWakeWriter();
   }
 
-  void unlock_shared() {
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-
-    uint32_t Desired {};
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
-    do {
-      LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
-      LOGMAN_THROW_A_FMT((Expected & READ_OWNER_COUNT_MASK) != 0, "Trying to read-unlock something not read-locked!");
-
-      // Decrement the shared counter.
-      Desired = Expected - READ_OWNER_INCREMENT;
-    } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
-#else
-    Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
-#endif
-
-    // Handle read->write handoff if there are any waiting writers, and no readers left.
-    // Only one path here but still need to be careful to not dead-lock waiting writers.
-    // - If there are waiters /but/ this is not the final unlock_shared, then don't wake writer.
-    //   - Writer would wake and immediately sleep again if we woke on every unlock_shared.
-    // - If there are waiters and this is the final unlock_shared, then wake a /single/ writer.
-    // - We ignore any reader-waiters here as they must wait their turn for writers that are waiting.
-    if ((Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0) {
-      FutexWakeWriter();
-    }
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportReadOwnerOverflow() {
+    LOGMAN_THROW_A_FMT(false, "Overflow in read-owners!");
   }
 
-  bool try_lock() {
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-
-    uint32_t Expected = 0;
-
-    // Try and grab the owned bit.
-    uint32_t Desired = WRITE_OWNED_BIT;
-
-    // try to CAS immediately.
-    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
-  }
-
-  // Can race with other threads trying to lock shared!
-  bool try_lock_shared() {
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
-
-    // Exclusively owned or has a list of waiting owners. Can't pass.
-    if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
-      return false;
-    }
-
-    // Try to add reader.
-    uint32_t Desired = Expected + READ_OWNER_INCREMENT;
-    LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
-
-    // Uncontended mutex check
-    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
-  }
-
-#if !defined(_WIN32)
-  // Initialize the internal mutex object to its default initializer state.
-  // Should only ever be used in the child process when a Linux fork() has occured.
-  void StealAndDropActiveLocks() {
-    Futex = 0;
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportInvalidReadUnlock(uint32_t Expected) {
+    LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
+    LOGMAN_THROW_A_FMT((Expected & READ_OWNER_COUNT_MASK) != 0, "Trying to read-unlock something not read-locked!");
   }
 #endif
-
-private:
 
 #if !defined(_WIN32)
   void FutexWaitForWriteAvailable(uint32_t Expected) {

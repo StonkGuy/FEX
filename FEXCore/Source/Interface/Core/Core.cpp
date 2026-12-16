@@ -123,14 +123,13 @@ struct GetFrameBlockInfoResult {
 };
 static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* Frame) {
   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-
-  if (InlineHeader) {
-    auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
-    return {InlineHeader, InlineTail};
+  if (!BlockBegin) {
+    return {nullptr, nullptr};
   }
 
-  return {InlineHeader, nullptr};
+  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
+  auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(BlockBegin + InlineHeader->OffsetToBlockTail);
+  return {InlineHeader, InlineTail};
 }
 
 bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
@@ -897,6 +896,28 @@ static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* Syscal
     }
   }
   SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
+}
+
+// Note: Called under preserve_all ABI without resetting host FPCR (AH/FIZ/NEP remain active).
+// Keep this function and its uncontended path free of FP/SIMD operations sensitive to host FPCR.
+FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
+                                                                         uint64_t GuestRIP) {
+  if constexpr (BLOCK_DEBUGGING) {
+    if (CTX->BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
+      return 0;
+    }
+  }
+
+  auto Thread = Frame->Thread;
+
+  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets looked up or compiled.
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
+
+  // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
+  Thread->CPUBackend->SyncCodeBufferUpdate();
+
+  // Pure-integer L1/L2/L3 lookup (Dispatcher checks L1/L2 before falling through here).
+  return Thread->LookupCache->FindBlock(Thread, GuestRIP);
 }
 
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {

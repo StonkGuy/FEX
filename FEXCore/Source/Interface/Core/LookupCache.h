@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Interface/Context/Context.h"
+#include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SHMStats.h>
 #include <FEXCore/Utils/WritePriorityMutex.h>
@@ -281,52 +282,11 @@ public:
   void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
     // If host pointer was found in L2 or L3, then add it to the counter.
     // Keeping track not L1 misses, but specifically L2/L3 hits.
-    if ((++L2L3CacheHits & 0x3FF) != 0) {
+    if ((++L2L3CacheHits & 0x3FF) != 0) [[likely]] {
       return;
     }
 
-    const auto CurrentTime = std::chrono::steady_clock::now();
-    const auto Period = CurrentTime - LastPeriod;
-    if (Period >= SamplePeriod) {
-      // If larger than the sample period then check if we need to increase L1 cache size.
-      const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
-
-      if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
-        if (CurrentL1Entries < MAX_L1_ENTRIES) {
-          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
-          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
-
-          CurrentL1Entries <<= 1;
-          L1PointerMask = CurrentL1Entries - 1;
-
-          // Update the thread's L1 pointer mask to increase how much cache it uses.
-          // Since we're in C-code, this is safe to update here.
-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
-
-          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
-          AddL1Entry(GuestAddress, HostCode);
-        }
-      } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
-        if (CurrentL1Entries > MIN_L1_ENTRIES) {
-          CurrentL1Entries >>= 1;
-          L1PointerMask = CurrentL1Entries - 1;
-
-          // Madvise the entries that we are dropping. Gives the memory back to the OS.
-          LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
-          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
-          FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
-
-          // Update the thread's L1 pointer mask to increase how much cache it uses.
-          // Since we're in C-code, this is safe to update here.
-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
-        }
-      }
-
-      // Update Last period to start again.
-      LastPeriod = CurrentTime;
-      L2L3CacheHits = 0;
-    }
+    UpdateDynamicL1StatsSlow(Thread, GuestAddress, HostCode);
   }
 
   GuestToHostMap* Shared = nullptr;
@@ -461,6 +421,62 @@ public:
   }
 
 private:
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  UpdateDynamicL1StatsSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+    const auto CurrentTime = std::chrono::steady_clock::now();
+    const auto Period = CurrentTime - LastPeriod;
+    if (Period >= SamplePeriod) {
+      // If larger than the sample period then check if we need to increase L1 cache size.
+      const uint64_t PeriodMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count());
+      const __uint128_t ScaledHits = static_cast<__uint128_t>(L2L3CacheHits) * 1000U;
+
+      if (ScaledHits >= static_cast<__uint128_t>(DynamicL1CacheIncreaseCountHeuristic()) * PeriodMs) {
+        if (CurrentL1Entries < MAX_L1_ENTRIES) {
+          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+
+          CurrentL1Entries <<= 1;
+          L1PointerMask = CurrentL1Entries - 1;
+
+          // Update the thread's L1 pointer mask to increase how much cache it uses.
+          // Since we're in C-code, this is safe to update here.
+          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+
+          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
+          AddL1Entry(GuestAddress, HostCode);
+        }
+      } else if (ScaledHits < static_cast<__uint128_t>(DynamicL1CacheDecreaseCountHeuristic()) * PeriodMs) {
+        if (CurrentL1Entries > MIN_L1_ENTRIES) {
+          CurrentL1Entries >>= 1;
+          L1PointerMask = CurrentL1Entries - 1;
+
+          // Madvise the entries that we are dropping. Gives the memory back to the OS.
+          LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+          FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+
+          // Update the thread's L1 pointer mask to increase how much cache it uses.
+          // Since we're in C-code, this is safe to update here.
+          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+        }
+      }
+
+      // Update Last period to start again.
+      LastPeriod = CurrentTime;
+      L2L3CacheHits = 0;
+    }
+  }
+
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void InsertCachedCodePageSlow(uint64_t Page, uint64_t Address) {
+    CachedCodePages[Page].insert(Address);
+  }
+
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  ClearL2CacheAndRetry(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
+    ClearL2Cache(lk);
+    CacheBlockMapping(FullAddress, Entry, false, lk);
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(GuestAddress)];
     L1Entry.GuestCode = GuestAddress;
@@ -469,7 +485,11 @@ private:
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
     for (const auto& CodePage : Entry.CodePages) {
-      CachedCodePages[CodePage >> 12].insert(Address);
+      const uint64_t Page = CodePage >> 12;
+      auto PageIt = CachedCodePages.find(Page);
+      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
+        InsertCachedCodePageSlow(Page, Address);
+      }
     }
 
     // Do L1
@@ -489,10 +509,9 @@ private:
         // We don't have a page pointer for this address
         // Allocate one now if we can
         uintptr_t NewPageBacking = AllocateBackingForPage();
-        if (!NewPageBacking) {
+        if (!NewPageBacking) [[unlikely]] {
           // Couldn't allocate, clear L2 and retry
-          ClearL2Cache(lk);
-          CacheBlockMapping(FullAddress, Entry, false, lk);
+          ClearL2CacheAndRetry(FullAddress, Entry, lk);
           return;
         }
         Pointers[Address] = NewPageBacking;

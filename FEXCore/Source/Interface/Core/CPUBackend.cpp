@@ -345,7 +345,12 @@ namespace CPU {
     return nullptr;
   }
 
-  bool CPUBackend::SyncCodeBufferUpdate() {
+  FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
+    if (!HasCodeBufferUpdate()) {
+      return false;
+    }
+    // CheckCodeBufferUpdate may replace and release CurrentCodeBuffer; clear any stale block header pointer first.
+    ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
     if (auto Prev = CheckCodeBufferUpdate()) {
       if (ThreadState->CallRetStackBase) {
         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);

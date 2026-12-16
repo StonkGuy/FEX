@@ -636,7 +636,7 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
 
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
 #ifndef VIXL_SIMULATOR
-  if (EmitterCTX->HostFeatures.SupportsAFP) {
+  if (Options.SetAFP && EmitterCTX->HostFeatures.SupportsAFP) {
     // Enable AFP features when filling JIT state.
     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
 
@@ -680,7 +680,7 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
 
 void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
 #ifndef VIXL_SIMULATOR
-  if (EmitterCTX->HostFeatures.SupportsAFP) {
+  if (Options.FPCR && EmitterCTX->HostFeatures.SupportsAFP) {
     // Disable AFP features when spilling registers.
     //
     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
@@ -714,7 +714,9 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   unsigned PFAFSpillMask = Options.GPRSpillMask & PFAFMask;
   Options.GPRSpillMask &= ~PFAFSpillMask;
 
-  str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  if (Options.CallRetSP) {
+    str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  }
 
   for (size_t i = 0; i < StaticRegisters.size(); i += 2) {
     auto Reg1 = StaticRegisters[i];
@@ -729,7 +731,7 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   }
 
   // Now handle PF/AF
-  if (Options.NZCV && PFAFSpillMask) {
+  if (Options.PFAF.value_or(Options.NZCV) && PFAFSpillMask) {
     auto PFOffset = offsetof(FEXCore::Core::CpuStateFrame, State.pf_raw);
     auto AFOffset = offsetof(FEXCore::Core::CpuStateFrame, State.af_raw);
     LOGMAN_THROW_A_FMT(PFAFSpillMask == PFAFMask, "PF/AF not spilled together");
@@ -811,7 +813,9 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
   ldr(STATE, TmpReg, CPU_AREA_EMULATOR_DATA_OFFSET);
 #endif
 
-  ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  if (Options.CallRetSP) {
+    ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  }
 
   if (Options.NZCV) {
     // Regardless of what GPRs/FPRs we're filling, we need to fill NZCV since it
@@ -823,7 +827,12 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
     msr(ARMEmitter::SystemRegister::NZCV, TmpReg);
   }
 
-  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
+  FillSpecialRegs(TmpReg, TmpReg2,
+                  {
+                    .SetFIZ = Options.FPCR,
+                    .SetPredRegs = Options.PredRegs.value_or(Options.FPRs),
+                    .SetAFP = Options.FPCR,
+                  });
 
   if (Options.FPRs) {
     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
@@ -1119,6 +1128,10 @@ void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
 
   // Pop the general registers.
   PopGeneralRegisters(DynamicGPRs);
+}
+
+uint32_t Arm64Emitter::GetPreserveAllSRAMask() const {
+  return EmitterCTX->Config.Is64BitMode() ? x64::PreserveAll_SRAMask : x32::PreserveAll_SRAMask;
 }
 
 void Arm64Emitter::Align16B() {
