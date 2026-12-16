@@ -260,7 +260,7 @@ public:
 
   VMATracking::VMATouchResult TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
   void TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
-                   uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutTouchedForceTSO);
+                   uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutOldForceTSO, bool& OutNewForceTSO);
   bool TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
   VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
