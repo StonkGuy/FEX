@@ -1146,6 +1146,9 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     // A decode error can be caused by substituting zero for an inaccessible
     // instruction byte, so the instruction fetch fault takes priority.
     if (HitNonExecutableRange) {
+      if (!DecodeInst->InstSize && InstructionSize && InstructionSize < MAX_INST_SIZE) {
+        DecodeInst->InstSize = InstructionSize;
+      }
       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
     }
 
