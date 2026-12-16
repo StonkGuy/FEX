@@ -3,7 +3,7 @@
 Branch `eac-2611` is **FEX-2611.1** ([`4f9c1f1`](https://github.com/FEX-Emu/FEX/commit/4f9c1f1e36443d22d7655477e34f51b95b685bf1))
 **plus fidelity patches that let genuine Easy Anti-Cheat titles run under Proton on Arm64**: faithful `ptrace`,
 signal, seccomp and `/proc` emulation where the anti-cheat launcher, Wine/Proton or a debugger observes it, and a few
-performance and diagnostic changes found on the way. FEX's own [README.md](README.md) is unchanged.
+performance and diagnostic changes found on the way. FEX's own [Readme.md](Readme.md) is unchanged.
 
 Tested titles: VRChat is verified in game (EAC `301`, online session); Mini Royale's EAC launcher also reaches `301`.
 Results differ from game to game — each title ships its own EAC build and checks — so an untested game may or may not
@@ -13,7 +13,7 @@ work.
 log), and pull requests are all welcome. If you keep a fork with a fix or an improvement, please open a pull request
 against `eac-2611` too (with a test in `eac-tests/`): it gets reviewed, credited to you and shipped in the next tag.
 
-Releases are tags on this branch (`eac-2611.1`); the earlier ones (`eac-2610.1` to `eac-2610.5`) are on branch `eac-2610`, on FEX-2610. Fixes merged after the latest tag ship in the next one. The write-up — why each patch exists, how it was found,
+Releases are tags on this branch (`eac-2611.1` to `eac-2611.3`); the earlier ones (`eac-2610.1` to `eac-2610.5`) are on branch `eac-2610`, on FEX-2610. Fixes merged after the latest tag ship in the next one. The write-up — why each patch exists, how it was found,
 results and limits — is in the proof of concept,
 [StonkGuy/eac-arm64-emulation-poc](https://github.com/StonkGuy/eac-arm64-emulation-poc)
 ([docs/patches.md](https://github.com/StonkGuy/eac-arm64-emulation-poc/blob/master/docs/patches.md)). This is a
@@ -82,8 +82,13 @@ requests, so the table is in commit order (`git log --no-merges --reverse`), not
 Not on `eac-2611`, because FEX-2611 provides them: 0059 and 0064 (fetch fault address of a split instruction:
 upstream b65c96b75e, 511f58356e; their tests stay in `eac-tests/`), 0061 (XSETBV #GP: 61523a6db1), 0066 and 0067
 (0F B8/BC/BD decode and its test: 68f4c5fbc4, 95a305bc4d). The disk-cache revisions 0057, 0062 and 0068 are folded
-into 0056 (revision 1 on upstream version 43), and the InstCountCI updates 0058, 0063 and 0069 into one update
-regenerated on this branch.
+into 0056 (starting at revision 1 on upstream version 43; currently revision 4 / `33835` on `eac-2611.3`), and the
+InstCountCI updates 0058, 0063 and 0069 into one update regenerated on this branch.
+
+Post-`eac-2611.1` releases (`eac-2611.2` and `eac-2611.3`) also add fork disk-cache disablement, 128 MiB initial Linux
+code buffers with concurrency guards, cross-instruction `OP_PUSH`/`OP_POP` coalescing guards, VMA/signal fast paths,
+expanded `FoldBranch` patterns and SVE256 `VExtractToGPR` upper-lane fixes, XOR L1 indirect-branch hashing with hardware
+RSB call/return pairing, and the `FastL3Table` mirror with `preserve_all` fast L3 lookup.
 
 The other commits add [eac-tests/](eac-tests/), its CI workflow and this file; they touch nothing FEX builds.
 
