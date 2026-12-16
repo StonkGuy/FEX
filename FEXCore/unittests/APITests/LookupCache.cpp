@@ -685,3 +685,49 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - hot fields precede DiskC
   CHECK(Evicted == 6);
   CHECK(PageMap.size() == 14);
 }
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "FastL3Table - lock-free Seqlock concurrent reader/writer stress") {
+  auto* Shared = Cache()->Shared;
+  constexpr size_t NumKeys = 1024;
+  auto GuestForIdx = [](size_t i) -> uint64_t {
+    return 0x100000ULL + i * 0x40ULL;
+  };
+  auto HostForIdx = [](size_t i) -> uintptr_t {
+    return 0x40000000ULL + i * 0x100ULL;
+  };
+
+  std::atomic<bool> Stop {false};
+  std::atomic<uint64_t> TornReads {0};
+  std::vector<std::thread> Readers;
+  for (int r = 0; r < 4; ++r) {
+    Readers.emplace_back([&]() {
+      while (!Stop.load(std::memory_order_relaxed)) {
+        for (size_t i = 0; i < NumKeys; ++i) {
+          bool Contended = false;
+          const uintptr_t Got = Shared->LookupFastL3Seqlock(GuestForIdx(i), Contended);
+          if (!Contended && Got != 0 && Got != HostForIdx(i)) {
+            TornReads.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
+    });
+  }
+
+  for (int Round = 0; Round < 4; ++Round) {
+    for (size_t i = 0; i < NumKeys; ++i) {
+      auto lk = Shared->AcquireWriteLock();
+      const std::array<uint64_t, 1> Pages {GuestForIdx(i) & ~0xFFFULL};
+      Shared->AddBlockMapping(GuestForIdx(i), Pages, reinterpret_cast<void*>(HostForIdx(i)), lk);
+    }
+    for (size_t i = 0; i < NumKeys; i += 2) {
+      auto lk = Shared->AcquireWriteLock();
+      Shared->Erase(GuestForIdx(i), lk);
+    }
+  }
+
+  Stop.store(true, std::memory_order_relaxed);
+  for (auto& T : Readers) {
+    T.join();
+  }
+  CHECK(TornReads.load() == 0);
+}

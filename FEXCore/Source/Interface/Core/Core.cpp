@@ -999,9 +999,8 @@ static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* Syscal
 namespace {
 enum LookupColdFlags : uint32_t {
   COLD_WAKE_INVAL = 1U << 0,
-  COLD_WAKE_SHARED = 1U << 1,
-  COLD_UPDATE_L1_STATS = 1U << 2,
-  COLD_DO_LOOKUP = 1U << 3,
+  COLD_UPDATE_L1_STATS = 1U << 1,
+  COLD_DO_LOOKUP = 1U << 2,
 };
 
 struct ScopedHostFPCR {
@@ -1029,9 +1028,6 @@ __attribute__((noinline)) uintptr_t LookupExistingBlockColdImpl(ContextImpl* CTX
   auto* Thread = Frame->Thread;
   auto* Cache = Thread->LookupCache.get();
 
-  if (ColdFlags & COLD_WAKE_SHARED) {
-    Cache->Shared->Lock.WakeWaitingWriter();
-  }
   if (ColdFlags & COLD_WAKE_INVAL) {
     CTX->CodeInvalidationMutex.WakeWaitingWriter();
   }
@@ -1085,37 +1081,12 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
     return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
   }
 
-  auto* Shared = Thread->LookupCache->Shared;
-  if (!Shared->Lock.TryLockSharedFast()) {
-    const uint32_t WakeFlags = COLD_DO_LOOKUP | (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U);
-    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
-  }
+  bool Contended = false;
+  const uintptr_t Host = Thread->LookupCache->Shared->LookupFastL3Seqlock(GuestRIP, Contended);
 
-  uintptr_t Host = 0;
-  {
-    const auto* Slots = Shared->FastL3Data;
-    const size_t Mask = Shared->FastL3Mask;
-    if (Slots) {
-      size_t Idx = LookupCache::GuestToHostMap::FastL3Hash(GuestRIP) & Mask;
-      size_t Rem = Mask + 1;
-      do {
-        const auto& Slot = Slots[Idx];
-        const uintptr_t SlotHost = Slot.HostCode;
-        if (SlotHost == 0) {
-          break;
-        }
-        if (Slot.GuestAddr == GuestRIP) {
-          Host = SlotHost;
-          break;
-        }
-        Idx = (Idx + 1) & Mask;
-      } while (--Rem != 0);
-    }
-  }
-
-  uint32_t WakeFlags = Frame->Thread->LookupCache->Shared->Lock.TryUnlockSharedNoWake() ? COLD_WAKE_SHARED : 0U;
-  if (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake()) {
-    WakeFlags |= COLD_WAKE_INVAL;
+  const uint32_t WakeFlags = CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U;
+  if (Contended) {
+    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
   }
 
   if (Host == 0) {

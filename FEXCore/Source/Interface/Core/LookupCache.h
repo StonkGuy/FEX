@@ -15,6 +15,7 @@
 #include <FEXCore/fextl/memory_resource.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -97,8 +98,10 @@ struct GuestToHostMap {
   // Hot L3 flat open-addressed mirror of BlockList (empty sentinel: HostCode == 0).
   // Invariant: FastL3Data == nullptr iff FastL3Mask == 0; otherwise FastL3Data points
   // to FastL3Mask + 1 (power of 2 >= 256) slots with strictly <= 50% occupancy.
-  FastL3Slot* FastL3Data {};
-  size_t FastL3Mask {};
+  // Protected for writes by Lock (exclusive); lock-free readers validate FastL3Seq even & matching.
+  alignas(64) std::atomic<uint64_t> FastL3Seq {0};
+  std::atomic<FastL3Slot*> FastL3Data {nullptr};
+  std::atomic<size_t> FastL3Mask {0};
 
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
@@ -167,8 +170,8 @@ struct GuestToHostMap {
   }
 
   [[gnu::always_inline]] inline uintptr_t FindHostCodeFast(uint64_t Address, const LookupCacheReadLockToken&) const {
-    const FastL3Slot* Slots = FastL3Data;
-    const size_t Mask = FastL3Mask;
+    const FastL3Slot* Slots = FastL3Data.load(std::memory_order_relaxed);
+    const size_t Mask = FastL3Mask.load(std::memory_order_relaxed);
     if (!Slots) [[unlikely]] {
       return 0;
     }
@@ -184,6 +187,47 @@ struct GuestToHostMap {
       }
       Idx = (Idx + 1) & Mask;
     }
+  }
+
+  // Lock-free Seqlock FastL3 probe; caller holds CodeInvalidationMutex shared (prevents FastL3Clear).
+  // Bounded by Mask + 1 (occupancy <= 50%) for predictable register/loop bounds under preserve_all.
+  [[gnu::always_inline]] inline uintptr_t LookupFastL3Seqlock(uint64_t Address, bool& OutContended) const {
+    const uint64_t Seq1 = FastL3Seq.load(std::memory_order_acquire);
+    if (Seq1 & 1ULL) {
+      OutContended = true;
+      return 0;
+    }
+
+    FastL3Slot* Slots = FastL3Data.load(std::memory_order_relaxed);
+    const size_t Mask = FastL3Mask.load(std::memory_order_relaxed);
+    uintptr_t Host = 0;
+    if (Slots) {
+      size_t Idx = FastL3Hash(Address) & Mask;
+      size_t Rem = Mask + 1;
+      do {
+        FastL3Slot& Slot = Slots[Idx];
+        const uintptr_t SlotHost = std::atomic_ref<uintptr_t>(Slot.HostCode).load(std::memory_order_relaxed);
+        if (SlotHost == 0) {
+          break;
+        }
+        const uint64_t SlotGuest = std::atomic_ref<uint64_t>(Slot.GuestAddr).load(std::memory_order_relaxed);
+        if (SlotGuest == Address) {
+          Host = SlotHost;
+          break;
+        }
+        Idx = (Idx + 1) & Mask;
+      } while (--Rem != 0);
+    }
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t Seq2 = FastL3Seq.load(std::memory_order_relaxed);
+    if (Seq1 != Seq2) {
+      OutContended = true;
+      return 0;
+    }
+
+    OutContended = false;
+    return Host;
   }
 
   [[gnu::always_inline]] inline const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
@@ -247,7 +291,25 @@ struct GuestToHostMap {
 
 private:
   fextl::vector<FastL3Slot> FastL3Storage;
+  // Retain superseded hash tables until ClearCache / ~GuestToHostMap so lock-free Seqlock readers never hit UAF.
+  fextl::vector<fextl::vector<FastL3Slot>> RetiredFastL3Storage;
   size_t FastL3Count {};
+
+  uint64_t FastL3WriteBegin() {
+    const uint64_t Seq = FastL3Seq.load(std::memory_order_relaxed);
+    FastL3Seq.store(Seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    return Seq;
+  }
+
+  void FastL3WriteEnd(uint64_t Seq) {
+    FastL3Seq.store(Seq + 2, std::memory_order_release);
+  }
+
+  static void FastL3WriteSlot(FastL3Slot& Slot, uint64_t Guest, uintptr_t Host) {
+    std::atomic_ref<uint64_t>(Slot.GuestAddr).store(Guest, std::memory_order_relaxed);
+    std::atomic_ref<uintptr_t>(Slot.HostCode).store(Host, std::memory_order_relaxed);
+  }
 
   void FastL3Rehash(size_t NewSize) {
     fextl::vector<FastL3Slot> NewStorage(NewSize, FastL3Slot {0, 0});
@@ -261,9 +323,14 @@ private:
         NewStorage[Idx] = Old;
       }
     }
+    const uint64_t Seq = FastL3WriteBegin();
+    if (!FastL3Storage.empty()) {
+      RetiredFastL3Storage.push_back(std::move(FastL3Storage));
+    }
     FastL3Storage = std::move(NewStorage);
-    FastL3Data = FastL3Storage.data();
-    FastL3Mask = NewMask;
+    FastL3Data.store(FastL3Storage.data(), std::memory_order_relaxed);
+    FastL3Mask.store(NewMask, std::memory_order_relaxed);
+    FastL3WriteEnd(Seq);
   }
 
   void FastL3Insert(uint64_t Address, uintptr_t HostCode) {
@@ -271,60 +338,69 @@ private:
       FastL3Erase(Address);
       return;
     }
-    if (FastL3Mask == 0 || (FastL3Count + 1) * 2 > FastL3Storage.size()) [[unlikely]] {
+    if (FastL3Mask.load(std::memory_order_relaxed) == 0 || (FastL3Count + 1) * 2 > FastL3Storage.size()) [[unlikely]] {
       FastL3Rehash(FastL3Storage.empty() ? 256 : FastL3Storage.size() * 2);
     }
-    const size_t Mask = FastL3Mask;
+    const uint64_t Seq = FastL3WriteBegin();
+    const size_t Mask = FastL3Mask.load(std::memory_order_relaxed);
+    FastL3Slot* Slots = FastL3Data.load(std::memory_order_relaxed);
     size_t Idx = FastL3Hash(Address) & Mask;
     while (true) {
-      auto& Slot = FastL3Data[Idx];
+      auto& Slot = Slots[Idx];
       if (Slot.HostCode == 0) {
-        Slot = {Address, HostCode};
+        FastL3WriteSlot(Slot, Address, HostCode);
         ++FastL3Count;
-        return;
+        break;
       }
       if (Slot.GuestAddr == Address) {
-        Slot.HostCode = HostCode;
-        return;
+        std::atomic_ref<uintptr_t>(Slot.HostCode).store(HostCode, std::memory_order_relaxed);
+        break;
       }
       Idx = (Idx + 1) & Mask;
     }
+    FastL3WriteEnd(Seq);
   }
 
   void FastL3Erase(uint64_t Address) {
-    if (!FastL3Data) {
+    FastL3Slot* Slots = FastL3Data.load(std::memory_order_relaxed);
+    if (!Slots) {
       return;
     }
-    const size_t Mask = FastL3Mask;
+    const size_t Mask = FastL3Mask.load(std::memory_order_relaxed);
     size_t Hole = FastL3Hash(Address) & Mask;
     while (true) {
-      const uintptr_t Host = FastL3Data[Hole].HostCode;
+      const uintptr_t Host = Slots[Hole].HostCode;
       if (Host == 0) {
         return;
       }
-      if (FastL3Data[Hole].GuestAddr == Address) {
+      if (Slots[Hole].GuestAddr == Address) {
         break;
       }
       Hole = (Hole + 1) & Mask;
     }
+    const uint64_t Seq = FastL3WriteBegin();
     --FastL3Count;
     size_t Cur = (Hole + 1) & Mask;
-    while (FastL3Data[Cur].HostCode != 0) {
-      const size_t Home = FastL3Hash(FastL3Data[Cur].GuestAddr) & Mask;
+    while (Slots[Cur].HostCode != 0) {
+      const size_t Home = FastL3Hash(Slots[Cur].GuestAddr) & Mask;
       if (((Hole - Home) & Mask) < ((Cur - Home) & Mask)) {
-        FastL3Data[Hole] = FastL3Data[Cur];
+        FastL3WriteSlot(Slots[Hole], Slots[Cur].GuestAddr, Slots[Cur].HostCode);
         Hole = Cur;
       }
       Cur = (Cur + 1) & Mask;
     }
-    FastL3Data[Hole] = {0, 0};
+    FastL3WriteSlot(Slots[Hole], 0, 0);
+    FastL3WriteEnd(Seq);
   }
 
   void FastL3Clear() {
-    FastL3Storage = {};
-    FastL3Data = nullptr;
-    FastL3Mask = 0;
+    const uint64_t Seq = FastL3WriteBegin();
+    FastL3Data.store(nullptr, std::memory_order_relaxed);
+    FastL3Mask.store(0, std::memory_order_relaxed);
     FastL3Count = 0;
+    FastL3WriteEnd(Seq);
+    FastL3Storage = {};
+    RetiredFastL3Storage.clear();
   }
 };
 
