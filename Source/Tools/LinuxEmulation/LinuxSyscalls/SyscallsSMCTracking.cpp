@@ -415,6 +415,14 @@ LoadCodeCache(FEXCore::Core::InternalThreadState& Thread, VMATracking::VMATracki
   return Result;
 }
 
+void SyscallHandler::FlushDeferredVMAResources(FEXCore::Core::InternalThreadState* Thread,
+                                               fextl::vector<VMATracking::MappedResource>& DeferredDeletions) {
+  if (!DeferredDeletions.empty()) {
+    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+    DeferredDeletions.clear();
+  }
+}
+
 void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length, int prot, int flags,
                                 int fd, off_t offset) {
   LOGMAN_THROW_A_FMT(Is64Bit || (length >> 32) == 0, "values must fit to 32 bits");
@@ -457,7 +465,7 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
   if (NeedInvalidation) {
     InvalidateCodeRangeIfNecessary(Thread, Result, Size);
   }
-  DeferredDeletions.clear();
+  FlushDeferredVMAResources(Thread, DeferredDeletions);
 
   if (OverwroteForceTSO || LateMetadata) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
@@ -524,7 +532,7 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
   if (WasExecutable) {
     InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), Size);
   }
-  DeferredDeletions.clear();
+  FlushDeferredVMAResources(Thread, DeferredDeletions);
 
   if (Size && TouchedForceTSO) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
@@ -566,7 +574,7 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
   if (InvalidateOld || InvalidateNew) {
     InvalidateCodeRangeIfNecessaryOnRemap(Thread, OldAddr, Result, AlignedOldSize, AlignedNewSize, InvalidateOld, InvalidateNew);
   }
-  DeferredDeletions.clear();
+  FlushDeferredVMAResources(Thread, DeferredDeletions);
 
   const bool OldForceTSO = RemapRes.DelTouch.ForceTSO || RemapRes.OldHasForceTSO;
   const bool RemoveOldMoved = Moved && OldForceTSO && AlignedOldSize != 0;
@@ -852,7 +860,7 @@ uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadS
   if (Touch.Executable) {
     InvalidateCodeRangeIfNecessary(Thread, Result, Length);
   }
-  DeferredDeletions.clear();
+  FlushDeferredVMAResources(Thread, DeferredDeletions);
 
   if (Touch.ForceTSO && Length != 0) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
@@ -885,7 +893,7 @@ uint64_t SyscallHandler::GuestShmdt(bool Is64Bit, FEXCore::Core::InternalThreadS
   if (DeleteRes.Executable) {
     InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uintptr_t>(shmaddr), DeleteRes.Length);
   }
-  DeferredDeletions.clear();
+  FlushDeferredVMAResources(Thread, DeferredDeletions);
   return Result;
 }
 

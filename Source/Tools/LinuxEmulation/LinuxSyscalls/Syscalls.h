@@ -273,6 +273,8 @@ public:
                                          uint64_t Length, fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
   VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr,
                                           fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+  void FlushDeferredVMAResources(FEXCore::Core::InternalThreadState* Thread,
+                                 fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
 
