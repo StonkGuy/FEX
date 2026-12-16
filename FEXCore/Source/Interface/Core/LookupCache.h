@@ -12,6 +12,7 @@
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <stddef.h>
@@ -344,6 +345,12 @@ public:
 
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+    // A block can still be registered after its L1 slot has been reused.
+    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+    if (Known.GuestCode == Address) {
+      Known = {};
+    }
+
     // Do L1
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
@@ -452,8 +459,14 @@ private:
   }
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
-    for (const auto& CodePage : Entry.CodePages) {
-      CachedCodePages[CodePage >> 12].insert(Address);
+    // L3 has already supplied the translation. Only skip the page registrations on a repeat lookup.
+    // Always register newly published mappings, even if the host address was recycled.
+    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+    if (L1Only || Address == 0 || Known.GuestCode != Address || Known.HostCode != Entry.HostCode) {
+      for (const auto& CodePage : Entry.CodePages) {
+        CachedCodePages[CodePage >> 12].insert(Address);
+      }
+      Known = {Entry.HostCode, Address};
     }
 
     // Do L1
@@ -505,6 +518,14 @@ private:
     AllocateOffset = NewEnd;
     return PageMemory + NewBase;
   }
+
+  // Per-thread hints for CachedCodePages, protected by the same shared map lock.
+  // Mix high address bits so blocks colliding in L1 can occupy separate slots here.
+  static constexpr size_t KnownBlockIndex(uint64_t Address) {
+    return ((Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL) >> (64 - KnownBlockBits);
+  }
+  static constexpr size_t KnownBlockBits = 10;
+  std::array<LookupCacheEntry, 1U << KnownBlockBits> KnownCachedBlocks {};
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;

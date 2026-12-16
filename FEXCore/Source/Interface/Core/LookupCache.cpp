@@ -102,6 +102,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
+  KnownCachedBlocks.fill({});
 }
 
 void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
