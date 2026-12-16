@@ -173,8 +173,9 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
   // trap frame always does: the interrupted host context is the C++ half of the syscall handler that raised the trap,
   // which is abandoned rather than resumed, and a handler that moves rip back onto the `syscall` to retry it (Wine's
   // native-syscall path for EAC: rip -= 2) makes the frame's RIP equal OriginalRIP again.
-  if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException ||
-      Context->SeccompTrapRIP || (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
+  const uint64_t NewGuestRIP = guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP];
+  if (Context->OriginalRIP != NewGuestRIP || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP ||
+      (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
 
     // Restore previous `InSyscallInfo` structure.
     Frame->InSyscallInfo = Context->InSyscallInfo;
@@ -190,11 +191,14 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
     }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
-    ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
+    const bool PreserveSingleInst = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST) &&
+                                    Context->OriginalRIP == NewGuestRIP && !Context->FaultToTopAndGeneratedException &&
+                                    !Context->SeccompTrapRIP;
+    ArchHelpers::Context::SetFillSRASingleInst(ucontext, PreserveSingleInst);
     // Set our state register to point to our guest thread data
     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
 
-    Frame->State.rip = guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP];
+    Frame->State.rip = NewGuestRIP;
 
     // Restore segments.
     // FS and GS are explicitly ignored here, as WRFSGSbase is used instead.
@@ -260,7 +264,8 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
                                         FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
   // If the guest modified the RIP then we need to take special precautions here
-  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP ||
+  const uint64_t NewGuestRIP = guest_uctx->sc.ip;
+  if (Context->OriginalRIP != NewGuestRIP || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP ||
       (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
     // Restore previous `InSyscallInfo` structure.
     Frame->InSyscallInfo = Context->InSyscallInfo;
@@ -276,14 +281,17 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
     }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
-    ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
+    const bool PreserveSingleInst = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST) &&
+                                    Context->OriginalRIP == NewGuestRIP && !Context->FaultToTopAndGeneratedException &&
+                                    !Context->SeccompTrapRIP;
+    ArchHelpers::Context::SetFillSRASingleInst(ucontext, PreserveSingleInst);
     // Set our state register to point to our guest thread data
     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
 
     // XXX: Full context setting
     CTX->SetFlagsFromCompactedEFLAGS(Thread, guest_uctx->sc.flags);
 
-    Frame->State.rip = guest_uctx->sc.ip;
+    Frame->State.rip = NewGuestRIP;
     Frame->State.cs_idx = guest_uctx->sc.cs;
     Frame->State.ds_idx = guest_uctx->sc.ds;
     Frame->State.es_idx = guest_uctx->sc.es;
@@ -347,8 +355,9 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
                                           FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
   RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(Context->UContextLocation);
   // If the guest modified the RIP then we need to take special precautions here
-  if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException ||
-      Context->SeccompTrapRIP || (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
+  const uint64_t NewGuestRIP = guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP];
+  if (Context->OriginalRIP != NewGuestRIP || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP ||
+      (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
 
     // Restore previous `InSyscallInfo` structure.
     Frame->InSyscallInfo = Context->InSyscallInfo;
@@ -364,14 +373,17 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
     }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
-    ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
+    const bool PreserveSingleInst = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST) &&
+                                    Context->OriginalRIP == NewGuestRIP && !Context->FaultToTopAndGeneratedException &&
+                                    !Context->SeccompTrapRIP;
+    ArchHelpers::Context::SetFillSRASingleInst(ucontext, PreserveSingleInst);
     // Set our state register to point to our guest thread data
     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
 
     // XXX: Full context setting
     CTX->SetFlagsFromCompactedEFLAGS(Thread, guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EFL]);
 
-    Frame->State.rip = guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP];
+    Frame->State.rip = NewGuestRIP;
     Frame->State.cs_idx = guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_CS];
     Frame->State.ds_idx = guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_DS];
     Frame->State.es_idx = guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_ES];

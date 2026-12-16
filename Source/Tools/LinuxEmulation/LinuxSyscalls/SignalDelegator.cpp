@@ -351,7 +351,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // Pause was taken in a live-SRA dispatch exit / lookup loop where TMP1/TMP2/TMP4 may hold a
     // pre-pause HostPtr invalidated while paused. Re-enter via AbsoluteLoopTopAddressFillSRA.
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
-    ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
+    ArchHelpers::Context::SetFillSRASingleInst(
+      ucontext, (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST) != 0);
     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Thread->CurrentFrame));
   }
 
@@ -412,6 +413,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   const uint64_t EntryPC = ArchHelpers::Context::GetPc(ucontext);
   const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC) || IsAddressInLiveDispatcherLoop(EntryPC);
   const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(EntryPC);
+  const bool FromSingleStepDispatch =
+    IsAddressInCompileSingleStepExit(EntryPC) || (FromDispatchEntry && ArchHelpers::Context::GetArmReg(ucontext, 1) != 0);
   if (FromFastLookupExit) {
     // Faulted or trapped in Dispatcher's fast L3 lookup exit ([l_Done, br) or l_Miss trailing b(&l_Done)).
     // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
@@ -422,6 +425,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
   if (FromFastLookupExit || FromDispatchEntry) {
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
+  }
+  if (FromSingleStepDispatch) {
+    ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST;
   }
   if (IsTrapSignal && ThreadObject->SignalInfo.HasTrapSavedHostMask) {
     ContextBackup->sa_mask = ThreadObject->SignalInfo.TrapSavedHostMask;
@@ -679,6 +685,9 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
     const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
     const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
     const bool InLiveDispatch = IsAddressInFastLookupExit(OldPC) || IsAddressInLiveDispatcherLoop(OldPC);
+    const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(OldPC);
+    const bool FromSingleStepDispatch =
+      IsAddressInCompileSingleStepExit(OldPC) || (FromDispatchEntry && ArchHelpers::Context::GetArmReg(ucontext, 1) != 0);
     const bool InF64Helper = IsAddressInDispatcherF64Helpers(OldPC);
     const bool NeedSpillSRA = InJIT || InLiveDispatch || InF64Helper;
 
@@ -694,6 +703,9 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
       auto* ContextBackup = StoreThreadState(Thread, Signal, ucontext);
       if (InLiveDispatch) {
         ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
+      }
+      if (FromSingleStepDispatch) {
+        ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST;
       }
       ArchHelpers::Context::SetPc(ucontext,
                                   NeedSpillSRA ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);

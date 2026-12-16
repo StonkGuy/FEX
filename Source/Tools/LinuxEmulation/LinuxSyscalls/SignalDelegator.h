@@ -248,6 +248,11 @@ private:
     return Address >= Config.DispatcherBegin && Address < Config.DispatcherEnd;
   }
 
+  bool IsAddressInCompileSingleStepExit(uint64_t Address) const {
+    return Config.CompileSingleStepFaultAddress && Address >= Config.CompileSingleStepFaultAddress &&
+           Address < Config.CompileSingleStepFaultEnd;
+  }
+
   bool IsAddressInFastLookupExit(uint64_t Address) const {
     return (Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
             Address < Config.FastLookupInterruptFaultEnd) ||
@@ -255,8 +260,7 @@ private:
             Address < Config.FastLookupMissBranchAddress + 4) ||
            (Config.ExitFunctionLinkerFaultAddress && Address >= Config.ExitFunctionLinkerFaultAddress &&
             Address < Config.ExitFunctionLinkerFaultEnd) ||
-           (Config.CompileSingleStepFaultAddress && Address >= Config.CompileSingleStepFaultAddress &&
-            Address < Config.CompileSingleStepFaultEnd);
+           IsAddressInCompileSingleStepExit(Address);
   }
 
   bool IsAddressInLiveDispatcherLoop(uint64_t Address) const {
