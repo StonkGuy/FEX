@@ -19,6 +19,10 @@
 #include <memory>
 #include <optional>
 #include <sys/mman.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
@@ -222,3 +226,30 @@ TEST_CASE("CodeBuffer - 512 MiB 4x128 MiB zoned allocation never spans zone boun
   CHECK(SmallBuffer.ZoneBytes() == 1024 * 1024 * 16);
   CHECK(SmallBuffer.AtomicAllocateBuffer(1024).BufferAllocationOffset == SmallBuffer.ZoneBegin(0));
 }
+
+#ifndef _WIN32
+TEST_CASE_METHOD(SyncCodeBufferFixture, "ForkableCodeBufferLocks - LockBeforeFork and UnlockAfterFork do not deadlock") {
+  auto Prev = CTXImpl->GetLatest();
+  REQUIRE(Prev != nullptr);
+
+  CTXImpl->LockBeforeFork(Thread1);
+  pid_t Pid = fork();
+  REQUIRE(Pid >= 0);
+  if (Pid == 0) {
+    CTXImpl->UnlockAfterFork(Thread1, /*Child=*/true);
+    auto ChildBuf = CTXImpl->StartLargerCodeBuffer(Prev);
+    auto Latest = CTXImpl->GetLatest();
+    _exit((ChildBuf && Latest == ChildBuf && ChildBuf != Prev) ? 0 : 1);
+  }
+
+  CTXImpl->UnlockAfterFork(Thread1, /*Child=*/false);
+  int Status = 0;
+  REQUIRE(waitpid(Pid, &Status, 0) == Pid);
+  REQUIRE(WIFEXITED(Status));
+  CHECK(WEXITSTATUS(Status) == 0);
+
+  auto ParentBuf = CTXImpl->StartLargerCodeBuffer(Prev);
+  CHECK(ParentBuf != nullptr);
+  CHECK(ParentBuf != Prev);
+}
+#endif

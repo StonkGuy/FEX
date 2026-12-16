@@ -185,8 +185,22 @@ public:
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
+#ifndef _WIN32
+  void LockBeforeFork() {
+    Lock.lock();
+  }
+
+  void UnlockAfterFork(bool Child) {
+    if (Child) {
+      Lock.StealAndDropActiveLocks();
+    } else {
+      Lock.unlock();
+    }
+  }
+#endif
+
 private:
-  std::mutex Lock;
+  FEXCore::ForkableUniqueMutex Lock;
   fextl::shared_ptr<CodeBuffer> Latest;
   std::atomic<uint64_t> Generation {0};
 

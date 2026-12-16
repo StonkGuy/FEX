@@ -523,7 +523,7 @@ private:
   bool MonoDetected = false;
   std::atomic<uint64_t> MonoBackpatcherBlock;
 
-  std::mutex CodeBufferListLock;
+  FEXCore::ForkableUniqueMutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
 };
 } // namespace FEXCore::Context

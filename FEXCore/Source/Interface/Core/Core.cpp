@@ -466,20 +466,27 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
       CodeMapWriter->ResetAfterFork();
     }
 
-    CodeInvalidationMutex.StealAndDropActiveLocks();
     if (Config.StrictInProcessSplitLocks) {
       StrictSplitLockMutex = 0;
     }
+    CodeBufferListLock.StealAndDropActiveLocks();
+    SharedCodeBufferManager::UnlockAfterFork(true);
+    CodeInvalidationMutex.StealAndDropActiveLocks();
   } else {
-    CodeInvalidationMutex.unlock();
     if (Config.StrictInProcessSplitLocks) {
       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
     }
+    CodeBufferListLock.unlock();
+    SharedCodeBufferManager::UnlockAfterFork(false);
+    CodeInvalidationMutex.unlock();
   }
 }
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+  // Lock order: CodeInvalidationMutex -> SharedCodeBufferManager::Lock -> CodeBufferListLock -> Allocator -> StrictSplitLock -> DiskCache
   CodeInvalidationMutex.lock();
+  SharedCodeBufferManager::LockBeforeFork();
+  CodeBufferListLock.lock();
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
