@@ -522,7 +522,15 @@ namespace x64 {
         if (tp != nullptr && (clk_id == CLOCK_REALTIME || clk_id == CLOCK_MONOTONIC || clk_id == CLOCK_REALTIME_COARSE ||
                                clk_id == CLOCK_MONOTONIC_COARSE || clk_id == CLOCK_BOOTTIME)) {
           if (auto* Fn = FEX::VDSO::GetHostClockGetTime()) {
-            return static_cast<uint64_t>(static_cast<int64_t>(Fn(clk_id, tp)));
+            struct timespec LocalTS {};
+            const int64_t Res = static_cast<int64_t>(Fn(clk_id, &LocalTS));
+            if (Res != 0) {
+              return static_cast<uint64_t>(Res);
+            }
+            if (FaultSafeUserMemAccess::CopyToUser(tp, &LocalTS, sizeof(LocalTS))) {
+              return -EFAULT;
+            }
+            return 0;
           }
         }
         return SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>(Frame, static_cast<uint64_t>(clk_id), reinterpret_cast<uint64_t>(tp));
