@@ -49,8 +49,15 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL(rt_sigsuspend, [](FEXCore::Core::CpuStateFrame* Frame, uint64_t* unewset, size_t sigsetsize) -> uint64_t {
+    if (sigsetsize > sizeof(uint64_t)) {
+      return -EINVAL;
+    }
+    uint64_t NewSet {};
+    if (sigsetsize != 0 && FaultSafeUserMemAccess::CopyFromUser(&NewSet, unewset, sigsetsize)) {
+      return -EFAULT;
+    }
     return FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigSuspend(FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame),
-                                                                            unewset, sigsetsize);
+                                                                            &NewSet, sigsetsize);
   });
 
   REGISTER_SYSCALL_IMPL(userfaultfd, [](FEXCore::Core::CpuStateFrame* Frame, int flags) -> uint64_t {
