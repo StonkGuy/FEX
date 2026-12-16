@@ -30,6 +30,7 @@ $end_info$
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/LongJump.h>
 #include <FEXCore/Utils/Profiler.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -678,7 +679,17 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
   }
 
+#ifndef _WIN32
+  {
+    // Mask async signals on the calling OS thread (CreateThread may run on a parent thread
+    // constructing a child ThreadState, so guarding ThreadState's DeferredSignalRefCount would
+    // not defer signals on the caller) while acquiring SharedCodeBufferManager::Lock.
+    FEXCore::ScopedSignalMasker SignalMask {~0ULL};
+    CurrentCodeBuffer = SharedCodeBuffers.GetLatest(CurrentCodeBufferGeneration);
+  }
+#else
   CurrentCodeBuffer = SharedCodeBuffers.GetLatest(CurrentCodeBufferGeneration);
+#endif
   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
 }
 

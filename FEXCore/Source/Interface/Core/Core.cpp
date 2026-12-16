@@ -436,10 +436,9 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
 
   // Set up the thread manager state
   Thread->CurrentFrame->Thread = Thread;
+  Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
 
   InitializeCompiler(Thread);
-
-  Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
 
   if (Config.BlockJITNaming() || Config.GlobalJITNaming() || Config.LibraryJITNaming()) {
     // Allocate a JIT symbol buffer only if enabled.
