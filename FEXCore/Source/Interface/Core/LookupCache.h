@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stddef.h>
 #include <utility>
@@ -144,7 +145,7 @@ struct GuestToHostMap {
       .first->second;
   }
 
-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
+  [[gnu::always_inline]] inline const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
     auto HostCode = BlockList.find(Address);
     if (HostCode == BlockList.end()) {
       return nullptr;
@@ -220,7 +221,7 @@ public:
     Shared = &NewMap;
   }
 
-  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  FEXCORE_PRESERVE_ALL_ATTR uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try L1, no lock needed
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
@@ -314,6 +315,11 @@ public:
   void AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk) {
     const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
 
+    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+    if (Known.GuestCode == Address) {
+      Known = {};
+    }
+
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
     CacheBlockMapping(Address, Entry, true, lk);
@@ -326,6 +332,11 @@ public:
 
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+    if (Known.GuestCode == Address) {
+      Known = {};
+    }
+
     // Do L1
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
@@ -462,14 +473,55 @@ private:
     }
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void InsertCachedCodePageSlow(uint64_t Page, uint64_t Address) {
-    CachedCodePages[Page].insert(Address);
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  EnsureCachedCodePagesSlow(uint64_t Address, const GuestToHostMap::BlockEntry& Entry) {
+    for (const auto& CodePage : Entry.CodePages) {
+      const uint64_t Page = CodePage >> 12;
+      auto PageIt = CachedCodePages.find(Page);
+      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
+        CachedCodePages[Page].insert(Address);
+      }
+    }
+    if (Address != 0) {
+      KnownCachedBlocks[KnownBlockIndex(Address)] = {Address, Entry.HostCode};
+    }
   }
 
   FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
   ClearL2CacheAndRetry(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
     ClearL2Cache(lk);
     CacheBlockMapping(FullAddress, Entry, false, lk);
+  }
+
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  CacheL2MappingSlow(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
+    // Do ful map
+    uint64_t Address = FullAddress & (VirtualMemSize - 1);
+
+    uint64_t PageOffset = Address & (0x0FFF);
+    Address >>= 12;
+
+    uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+    uint64_t LocalPagePointer = Pointers[Address];
+    if (!LocalPagePointer) {
+      // We don't have a page pointer for this address
+      // Allocate one now if we can
+      uintptr_t NewPageBacking = AllocateBackingForPage();
+      if (!NewPageBacking) [[unlikely]] {
+        // Couldn't allocate, clear L2 and retry
+        ClearL2CacheAndRetry(FullAddress, Entry, lk);
+        return;
+      }
+      Pointers[Address] = NewPageBacking;
+      LocalPagePointer = NewPageBacking;
+    }
+
+    // Add the new pointer to the page block
+    auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+
+    // This silently replaces existing mappings
+    BlockPointers[PageOffset].GuestCode = FullAddress;
+    BlockPointers[PageOffset].HostCode = Entry.HostCode;
   }
 
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
@@ -479,46 +531,16 @@ private:
   }
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
-    for (const auto& CodePage : Entry.CodePages) {
-      const uint64_t Page = CodePage >> 12;
-      auto PageIt = CachedCodePages.find(Page);
-      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
-        InsertCachedCodePageSlow(Page, Address);
-      }
+    const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+    if (Address == 0 || Known.GuestCode != Address || Known.HostCode != Entry.HostCode) [[unlikely]] {
+      EnsureCachedCodePagesSlow(Address, Entry);
     }
 
     // Do L1
     AddL1Entry(Address, Entry.HostCode);
 
-    if (!DisableL2Cache() && !L1Only) {
-      // Do ful map
-      auto FullAddress = Address;
-      Address = Address & (VirtualMemSize - 1);
-
-      uint64_t PageOffset = Address & (0x0FFF);
-      Address >>= 12;
-
-      uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-      uint64_t LocalPagePointer = Pointers[Address];
-      if (!LocalPagePointer) {
-        // We don't have a page pointer for this address
-        // Allocate one now if we can
-        uintptr_t NewPageBacking = AllocateBackingForPage();
-        if (!NewPageBacking) [[unlikely]] {
-          // Couldn't allocate, clear L2 and retry
-          ClearL2CacheAndRetry(FullAddress, Entry, lk);
-          return;
-        }
-        Pointers[Address] = NewPageBacking;
-        LocalPagePointer = NewPageBacking;
-      }
-
-      // Add the new pointer to the page block
-      auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
-
-      // This silently replaces existing mappings
-      BlockPointers[PageOffset].GuestCode = FullAddress;
-      BlockPointers[PageOffset].HostCode = Entry.HostCode;
+    if (!DisableL2Cache() && !L1Only) [[unlikely]] {
+      CacheL2MappingSlow(Address, Entry, lk);
     }
   }
 
@@ -534,6 +556,18 @@ private:
 
     AllocateOffset = NewEnd;
     return PageMemory + NewBase;
+  }
+
+  struct KnownBlockEntry {
+    uint64_t GuestCode;
+    uintptr_t HostCode;
+  };
+  constexpr static size_t KNOWN_CACHED_BLOCKS_ENTRIES = 256; // Must be a power of 2
+  KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
+
+  static size_t KnownBlockIndex(uint64_t Address) {
+    const uint64_t Mixed = (Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL;
+    return static_cast<size_t>(Mixed >> 56);
   }
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2

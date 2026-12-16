@@ -302,3 +302,56 @@ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit t
   CTX.reset();
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter preserves invalidation across re-adds and clears") {
+  constexpr uint64_t GuestAddr = 0x10020ULL;
+  constexpr uintptr_t HostAddr1 = 0x11110000ULL;
+  constexpr uintptr_t HostAddr2 = 0x22220000ULL;
+  constexpr uint64_t CollidingAddr = GuestAddr + (1ULL << 20);
+  const std::array<uint64_t, 1> Pages1 {0x10000ULL};
+  const std::array<uint64_t, 2> Pages2 {0x10000ULL, 0x11000ULL};
+  const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
+
+  Cache()->AddBlockMapping(Thread, GuestAddr, Pages1, reinterpret_cast<void*>(HostAddr1));
+
+  // (a) Evict from L1, re-fetch from L2/L3 so KnownCachedBlocks hits, then verify InvalidateCacheRange still invalidates.
+  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+  REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr1));
+  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
+  CHECK(HasL1Entry(GuestAddr, HostAddr1));
+  CHECK(Cache()->InvalidateCacheRange(0x10000ULL, 0x1000ULL));
+  CHECK_FALSE(HasL1Entry(GuestAddr));
+  CHECK_FALSE(HasL2Entry(GuestAddr));
+  CHECK_FALSE(Cache()->InvalidateCacheRange(0x10000ULL, 0x1000ULL));
+
+  // Re-fetch populates KnownCachedBlocks for {GuestAddr, HostAddr1} again.
+  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
+  REQUIRE(HasL1Entry(GuestAddr, HostAddr1));
+
+  // (b1) Re-add with unchanged HostAddr1 spanning an extra page: exercises AddBlockMapping's explicit Known reset.
+  Cache()->AddBlockMapping(Thread, GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr1));
+  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+  CHECK_FALSE(HasL1Entry(GuestAddr));
+  CHECK_FALSE(HasL2Entry(GuestAddr));
+
+  // (b2) Populate KnownCachedBlocks for {GuestAddr, HostAddr1} then replace with new HostAddr2 spanning Pages2.
+  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
+  Cache()->AddBlockMapping(Thread, GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2));
+  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+  CHECK_FALSE(HasL1Entry(GuestAddr));
+  CHECK_FALSE(HasL2Entry(GuestAddr));
+
+  // (c) Repopulate KnownCachedBlocks before ClearThreadLocalCaches so the memset clear is non-vacuously tested.
+  REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
+  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
+  {
+    auto lk = Cache()->AcquireWriteLock();
+    Cache()->ClearThreadLocalCaches(lk);
+  }
+  REQUIRE_FALSE(HasL1Entry(GuestAddr));
+  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
+  CHECK(HasL1Entry(GuestAddr, HostAddr2));
+  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+  CHECK_FALSE(HasL1Entry(GuestAddr));
+  CHECK_FALSE(HasL2Entry(GuestAddr));
+}
