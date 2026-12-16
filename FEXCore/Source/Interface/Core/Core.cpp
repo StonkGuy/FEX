@@ -875,8 +875,99 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+template<typename T, size_t InlineCap>
+class SmallInlineVector {
+public:
+  SmallInlineVector() = default;
+  SmallInlineVector(const SmallInlineVector&) = delete;
+  SmallInlineVector& operator=(const SmallInlineVector&) = delete;
+
+  void reserve(size_t NewCap) {
+    if (NewCap > InlineCap) {
+      if (!Spilled) {
+        SpillToHeap(NewCap);
+      } else {
+        Heap.reserve(NewCap);
+      }
+    }
+  }
+
+  void push_back(const T& Val) {
+    if (Spilled) {
+      Heap.push_back(Val);
+      return;
+    }
+    if (Count < InlineCap) {
+      Inline[Count++] = Val;
+      return;
+    }
+    SpillToHeap(InlineCap * 2);
+    Heap.push_back(Val);
+  }
+
+  template<typename It>
+  void assign_range(It Begin, It End) {
+    const size_t N = static_cast<size_t>(std::distance(Begin, End));
+    if (N <= InlineCap && !Spilled) {
+      std::copy(Begin, End, Inline.data());
+      Count = N;
+      return;
+    }
+    if (!Spilled) {
+      Spilled = true;
+      Count = 0;
+    }
+    Heap.assign(Begin, End);
+  }
+
+  bool empty() const {
+    return Spilled ? Heap.empty() : Count == 0;
+  }
+
+  size_t size() const {
+    return Spilled ? Heap.size() : Count;
+  }
+
+  T* data() {
+    return Spilled ? Heap.data() : Inline.data();
+  }
+
+  const T* data() const {
+    return Spilled ? Heap.data() : Inline.data();
+  }
+
+  operator std::span<const T>() const {
+    return {data(), size()};
+  }
+
+  operator std::span<T>() {
+    return {data(), size()};
+  }
+
+  std::span<const T> span() const {
+    return {data(), size()};
+  }
+
+  std::span<T> span() {
+    return {data(), size()};
+  }
+
+private:
+  void SpillToHeap(size_t ReserveCap) {
+    Heap.reserve(ReserveCap);
+    Heap.insert(Heap.end(), Inline.data(), Inline.data() + Count);
+    Spilled = true;
+    Count = 0;
+  }
+
+  std::array<T, InlineCap> Inline {};
+  fextl::vector<T> Heap {};
+  size_t Count {0};
+  bool Spilled {false};
+};
+
 static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* SyscallHandler, FEXCore::Core::InternalThreadState* Thread,
-                                           fextl::vector<uint64_t>& UnregisteredPages) {
+                                           std::span<uint64_t> UnregisteredPages) {
   if (UnregisteredPages.empty()) {
     return;
   }
@@ -1113,7 +1204,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
       if (LoadedCode.BlockBegin) {
         // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
-        fextl::vector<uint64_t> UnregisteredPages;
+        SmallInlineVector<uint64_t, 8> UnregisteredPages;
         {
           auto rlk = Thread->LookupCache->AcquireReadLock();
           for (auto& CodePage : Hit.GuestPages) {
@@ -1123,7 +1214,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
           }
         }
         // Protect before publishing, see the comment at the JIT path below.
-        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
+        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
 
         LOGMAN_THROW_A_FMT(Hit.EntryPointRIPs.size() == Hit.EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
@@ -1223,7 +1314,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
     NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
-  fextl::vector<uint64_t> CodePages;
+  SmallInlineVector<uint64_t, 8> CodePages;
 
   if (NeedsAddGuestCodeRanges) {
     // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
@@ -1233,10 +1324,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     // page skips the protection once it sees the page registered, and would otherwise run its block (and write to the
     // page without faulting) before the first thread's mprotect lands. Invalidation can't interleave here, it takes
     // CodeInvalidationMutex exclusively.
-    CodePages.reserve(BlockInfo->CodePages.size());
-    CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+    CodePages.assign_range(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
 
-    fextl::vector<uint64_t> UnregisteredPages;
+    SmallInlineVector<uint64_t, 8> UnregisteredPages;
     {
       auto rlk = Thread->LookupCache->AcquireReadLock();
       for (auto CodePage : BlockInfo->CodePages) {
@@ -1245,7 +1335,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         }
       }
     }
-    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
+    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
   }
 
   // Phase 2: Disk Cache / CodeMap outside LookupCache lock
@@ -1279,7 +1369,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
     // Insert to lookup cache
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, wlk);
+      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages.span(), HostAddr, wlk);
     }
   }
 

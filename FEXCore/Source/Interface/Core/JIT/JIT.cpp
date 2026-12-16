@@ -547,21 +547,26 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     // If TF is set, the cache must be skipped as different code needs to be generated.
     Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
-  } else {
-    {
-      // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
-      auto lk_inval =
-        GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
-      HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
+  }
+
+  auto* CTXImpl = static_cast<Context::ContextImpl*>(Thread->CTX);
+  // Hold CodeInvalidationMutex shared across FindBlock -> branch patch -> AddBlockLink on the hit path.
+  auto AcquireInvalLock = [&]() {
+    return GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
+  };
+  std::optional<decltype(AcquireInvalLock())> lk_inval;
+  lk_inval.emplace(AcquireInvalLock());
+
+  HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
+  if (!HostCode) {
+    lk_inval.reset();
+    // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
+    auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+    HostCode = CTXImpl->CompileBlock(Frame, GuestRip, 0);
+    if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+      return HostCode;
     }
-    if (!HostCode) {
-      // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
-      auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
-      HostCode = static_cast<Context::ContextImpl*>(Thread->CTX)->CompileBlock(Frame, GuestRip, 0);
-      if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
-        return HostCode;
-      }
-    }
+    lk_inval.emplace(AcquireInvalLock());
   }
 
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
@@ -572,9 +577,6 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
-
-  // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
-  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
 
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();

@@ -20,6 +20,8 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
@@ -658,4 +660,28 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, r
     Shared->AddBlockMapping(PostClearGuest, PostClearPages, reinterpret_cast<void*>(PostClearHost), lk);
   }
   CHECK(Cache()->FindBlock(Thread, PostClearGuest) == PostClearHost);
+}
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - hot fields precede DiskCacheHitScratch and InvalidatePageMapRange threshold") {
+  CHECK(reinterpret_cast<uintptr_t>(&Cache()->Shared) == reinterpret_cast<uintptr_t>(Cache()));
+  CHECK(reinterpret_cast<uintptr_t>(&Cache()->DiskCacheHitScratch) >= reinterpret_cast<uintptr_t>(Cache()) + 16384);
+
+  std::unordered_map<uint64_t, std::vector<uint64_t>> PageMap;
+  for (uint64_t p = 100; p < 120; ++p) {
+    PageMap[p] = {p << 12};
+  }
+  // 20 pages in PageMap -> PageMap.size() >> 3 == 2.
+  // 2-page range takes find() branch; 4-page range takes map scan branch; both remove matching pages accurately.
+  size_t Evicted = 0;
+  CHECK(FEXCore::detail::InvalidatePageMapRange(PageMap, 100ULL << 12, 2ULL << 12, [&](const auto& Entries) {
+    Evicted += Entries.size();
+  }));
+  CHECK(Evicted == 2);
+  CHECK(PageMap.size() == 18);
+
+  CHECK(FEXCore::detail::InvalidatePageMapRange(PageMap, 110ULL << 12, 4ULL << 12, [&](const auto& Entries) {
+    Evicted += Entries.size();
+  }));
+  CHECK(Evicted == 6);
+  CHECK(PageMap.size() == 14);
 }

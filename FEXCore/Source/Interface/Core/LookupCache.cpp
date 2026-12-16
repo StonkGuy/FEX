@@ -25,7 +25,12 @@ GuestToHostMap::GuestToHostMap()
 
 LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   : ctx {CTX}
-  , LastPeriod {std::chrono::steady_clock::now()} {
+#ifdef ARCHITECTURE_arm64
+  , LastPeriodCycles {FEXCore::Utils::SpinWaitLock::GetCycleCounter()}
+#else
+  , LastPeriod {std::chrono::steady_clock::now()}
+#endif
+{
 
   const size_t L2Size = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE;
   TotalCacheSize = L2Size + MAX_L1_SIZE;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -63,6 +64,22 @@ public:
   }
 
   static void ClearICache(void* Begin, std::size_t Length) {
+#if defined(__aarch64__) && defined(__linux__)
+    // Fast path when both CTR_EL0.IDC (bit 28) and CTR_EL0.DIC (bit 29) are set:
+    // no per-line dc cvau / ic ivau loop is needed; dsb ishst + isb suffices.
+    static std::atomic<uint8_t> CachedIDCDIC {0};
+    uint8_t State = CachedIDCDIC.load(std::memory_order_relaxed);
+    if (State == 0) {
+      uint64_t CTR {};
+      __asm__ volatile("mrs %0, ctr_el0" : "=r"(CTR));
+      State = ((CTR >> 28) & 0x3U) == 0x3U ? 1 : 2;
+      CachedIDCDIC.store(State, std::memory_order_relaxed);
+    }
+    if (State == 1) {
+      __asm__ volatile("dsb ishst; isb" ::: "memory");
+      return;
+    }
+#endif
     __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
   }
 

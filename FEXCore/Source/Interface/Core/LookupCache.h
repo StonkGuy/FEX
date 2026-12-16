@@ -4,6 +4,7 @@
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SHMStats.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/Utils/WritePriorityMutex.h>
 
 #include <FEXCore/fextl/map.h>
@@ -36,7 +37,7 @@ namespace detail {
     const uint64_t PageCount = EndPage - StartPage + 1;
 
     bool Found = false;
-    if (PageCount <= PageMap.size()) {
+    if (PageCount <= (PageMap.size() >> 3)) {
       for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
         auto it = PageMap.find(Page);
         if (it != PageMap.end()) {
@@ -423,8 +424,7 @@ public:
     UpdateDynamicL1StatsSlow(Thread, GuestAddress, HostCode);
   }
 
-  GuestToHostMap* Shared = nullptr;
-  DiskCache::CodeHitData DiskCacheHitScratch {};
+
 
   // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
   // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.
@@ -567,11 +567,18 @@ public:
 private:
   __attribute__((noinline)) void
   UpdateDynamicL1StatsSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+#ifdef ARCHITECTURE_arm64
+    const uint64_t CurrentCycles = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
+    const uint64_t ElapsedCycles = CurrentCycles - LastPeriodCycles;
+    const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+    if (Freq != 0 && (ElapsedCycles * 4U) >= Freq) {
+      const uint64_t PeriodMs = std::max<uint64_t>(1, (ElapsedCycles * 1000ULL) / Freq);
+#else
     const auto CurrentTime = std::chrono::steady_clock::now();
     const auto Period = CurrentTime - LastPeriod;
     if (Period >= SamplePeriod) {
-      // If larger than the sample period then check if we need to increase L1 cache size.
-      const uint64_t PeriodMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count());
+      const uint64_t PeriodMs = std::max<uint64_t>(1, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()));
+#endif
       const __uint128_t ScaledHits = static_cast<__uint128_t>(L2L3CacheHits) * 1000U;
 
       if (ScaledHits >= static_cast<__uint128_t>(DynamicL1CacheIncreaseCountHeuristic()) * PeriodMs) {
@@ -606,7 +613,11 @@ private:
       }
 
       // Update Last period to start again.
+#ifdef ARCHITECTURE_arm64
+      LastPeriodCycles = CurrentCycles;
+#else
       LastPeriod = CurrentTime;
+#endif
       L2L3CacheHits = 0;
     }
   }
@@ -703,23 +714,31 @@ private:
     return PageMemory + NewBase;
   }
 
-  // Hot lookup fields first so they sit alongside `Shared` on the first cache line(s).
-  uintptr_t PagePointer;
-  uintptr_t L1Pointer;
-  uintptr_t L1PointerMask;
+public:
+  // Hot lookup fields packed into the first 64-byte cache line.
+  GuestToHostMap* Shared = nullptr;
+
+private:
+  uintptr_t PagePointer {};
+  uintptr_t L1Pointer {};
+  uintptr_t L1PointerMask {};
   uint64_t VirtualMemSize {};
   uint64_t L2L3CacheHits {};
   FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
   FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
 
-  uintptr_t PageMemory;
-  size_t TotalCacheSize;
+  uintptr_t PageMemory {};
+  size_t TotalCacheSize {};
   size_t AllocateOffset {};
 
   FEXCore::Context::ContextImpl* ctx;
   size_t CurrentL1Entries = MIN_L1_ENTRIES;
+#ifdef ARCHITECTURE_arm64
+  uint64_t LastPeriodCycles {};
+#else
   std::chrono::steady_clock::time_point LastPeriod {};
   constexpr static std::chrono::milliseconds SamplePeriod {250};
+#endif
   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
 
@@ -746,5 +765,9 @@ private:
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
   KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
+
+public:
+  // Cold scratch buffer placed after hot lookup members so fast lookups stay in L1 cache lines.
+  DiskCache::CodeHitData DiskCacheHitScratch {};
 };
 } // namespace FEXCore
