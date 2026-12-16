@@ -501,6 +501,13 @@ private:
    */
   void InitializeCompiler(FEXCore::Core::InternalThreadState* Thread);
 
+  static __attribute__((noinline)) uintptr_t
+  LookupExistingBlockColdImpl(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uintptr_t CandidateHost,
+                              uint32_t ColdFlags);
+  static FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR __attribute__((noinline)) uintptr_t
+  LookupExistingBlockColdTail(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uintptr_t CandidateHost,
+                              uint32_t ColdFlags);
+
   bool SupportsHardwareTSO = false;
   bool AtomicTSOEmulationEnabled = true;
   bool VectorAtomicTSOEmulationEnabled = false;
