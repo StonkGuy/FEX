@@ -355,3 +355,201 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
 }
+
+TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, replace, backshift erase, sentinels, and clear") {
+  auto* Shared = Cache()->Shared;
+  constexpr uint64_t SentinelZero = 0ULL;
+  constexpr uint64_t SentinelMax = UINT64_MAX;
+  constexpr uintptr_t ZeroHost = 0x10001000ULL;
+  constexpr uintptr_t MaxHost = 0x20002000ULL;
+
+  // Empty FastL3Table misses cleanly and Erase on nullptr table returns false.
+  {
+    auto lk = Shared->AcquireReadLock();
+    CHECK(Shared->FindHostCodeFast(0x40000ULL, lk) == 0);
+    CHECK(Shared->FindHostCodeFast(SentinelZero, lk) == 0);
+  }
+  {
+    auto lk = Shared->AcquireWriteLock();
+    CHECK_FALSE(Shared->Erase(0x40000ULL, lk));
+  }
+
+  // Deterministic Knuth Algorithm R wrap-around backward-shift test on a fresh 256-slot table,
+  // plus exact 50% load-factor rehash boundary (128th vs 129th insert).
+  auto FindKeyWithBucket = [](size_t Mask, size_t TargetBucket, uint64_t StartKey) -> uint64_t {
+    for (uint64_t k = StartKey;; k += 0x10ULL) {
+      if ((FEXCore::GuestToHostMap::FastL3Hash(k) & Mask) == TargetBucket) {
+        return k;
+      }
+    }
+  };
+  constexpr size_t InitialMask = 255;
+  const uint64_t K255a = FindKeyWithBucket(InitialMask, 255, 0x1000000ULL);
+  const uint64_t K255b = FindKeyWithBucket(InitialMask, 255, K255a + 0x10ULL);
+  const uint64_t K0 = FindKeyWithBucket(InitialMask, 0, 0x2000000ULL);
+  const std::array<uint64_t, 1> WrapPagesA {K255a & ~0xFFFULL};
+  const std::array<uint64_t, 1> WrapPagesB {K255b & ~0xFFFULL};
+  const std::array<uint64_t, 1> WrapPages0 {K0 & ~0xFFFULL};
+  constexpr uintptr_t H255a = 0x31000000ULL;
+  constexpr uintptr_t H255b = 0x32000000ULL;
+  constexpr uintptr_t H0 = 0x33000000ULL;
+
+  // Case 1: slots [255]=K255a, [0]=K0, [1]=K255b. Erasing K255a at 255 must shift K255b from
+  // slot 1 into slot 255 WITHOUT shifting K0 across 0 -> 255 past its home slot 0.
+  {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->AddBlockMapping(K255a, WrapPagesA, reinterpret_cast<void*>(H255a), lk);
+    Shared->AddBlockMapping(K0, WrapPages0, reinterpret_cast<void*>(H0), lk);
+    Shared->AddBlockMapping(K255b, WrapPagesB, reinterpret_cast<void*>(H255b), lk);
+    CHECK_FALSE(Shared->Erase(K255b + 1, lk));
+    CHECK(Shared->Erase(K255a, lk));
+    CHECK_FALSE(Shared->Erase(K255a, lk));
+  }
+  {
+    auto lk = Shared->AcquireReadLock();
+    CHECK(Shared->FastL3Mask == InitialMask);
+    CHECK(Shared->FindHostCodeFast(K255a, lk) == 0);
+    CHECK(Shared->FindHostCodeFast(K0, lk) == H0);
+    CHECK(Shared->FindHostCodeFast(K255b, lk) == H255b);
+  }
+  // Case 2: slots [255]=K255b, [0]=K255a, [1]=K0 (inserted after clearing to start at 255).
+  // Erasing K255b shifts K255a (0 -> 255) and K0 (1 -> 0).
+  {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->ClearCache(lk);
+    Shared->AddBlockMapping(K255b, WrapPagesB, reinterpret_cast<void*>(H255b), lk);
+    Shared->AddBlockMapping(K255a, WrapPagesA, reinterpret_cast<void*>(H255a), lk);
+    Shared->AddBlockMapping(K0, WrapPages0, reinterpret_cast<void*>(H0), lk);
+    CHECK(Shared->Erase(K255b, lk));
+  }
+  {
+    auto lk = Shared->AcquireReadLock();
+    CHECK(Shared->FindHostCodeFast(K255b, lk) == 0);
+    CHECK(Shared->FindHostCodeFast(K255a, lk) == H255a);
+    CHECK(Shared->FindHostCodeFast(K0, lk) == H0);
+  }
+  {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->ClearCache(lk);
+  }
+
+  // Exact 50% rehash threshold on a fresh 256-slot table: 128th stays at Mask=255, 129th doubles to Mask=511.
+  {
+    auto lk = Shared->AcquireWriteLock();
+    for (size_t i = 0; i < 128; ++i) {
+      const uint64_t G = 0x8000000ULL + i * 0x10ULL;
+      const std::array<uint64_t, 1> P {G & ~0xFFFULL};
+      Shared->AddBlockMapping(G, P, reinterpret_cast<void*>(0x40000000ULL + i * 0x10ULL), lk);
+    }
+    CHECK(Shared->FastL3Mask == 255);
+    const uint64_t G129 = 0x8000000ULL + 128 * 0x10ULL;
+    const std::array<uint64_t, 1> P129 {G129 & ~0xFFFULL};
+    Shared->AddBlockMapping(G129, P129, reinterpret_cast<void*>(0x40000000ULL + 128 * 0x10ULL), lk);
+    CHECK(Shared->FastL3Mask == 511);
+    Shared->ClearCache(lk);
+  }
+
+  // Insert sentinels (GuestAddr == 0 and UINT64_MAX) plus 600 distinct entries to force multiple
+  // FastL3Rehash doublings (256 -> 512 -> 1024 -> 2048).
+  const std::array<uint64_t, 1> SentinelPages {0x0000ULL};
+  const std::array<uint64_t, 1> MaxPages {0xFFFF'FFFF'FFFF'F000ULL};
+  constexpr size_t Count = 600;
+  auto GuestForIndex = [](size_t i) -> uint64_t {
+    return 0x100000ULL + i * 0x10ULL;
+  };
+  auto HostForIndex = [](size_t i) -> uintptr_t {
+    return 0x50000000ULL + i * 0x20ULL;
+  };
+
+  {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->AddBlockMapping(SentinelZero, SentinelPages, reinterpret_cast<void*>(ZeroHost), lk);
+    Shared->AddBlockMapping(SentinelMax, MaxPages, reinterpret_cast<void*>(MaxHost), lk);
+    for (size_t i = 0; i < Count; ++i) {
+      const uint64_t Guest = GuestForIndex(i);
+      const std::array<uint64_t, 1> Pages {Guest & ~0xFFFULL};
+      Shared->AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(HostForIndex(i)), lk);
+    }
+  }
+
+  {
+    auto lk = Shared->AcquireReadLock();
+    CHECK(Shared->FindHostCodeFast(SentinelZero, lk) == ZeroHost);
+    CHECK(Shared->FindHostCodeFast(SentinelMax, lk) == MaxHost);
+    for (size_t i = 0; i < Count; ++i) {
+      CHECK(Shared->FindHostCodeFast(GuestForIndex(i), lk) == HostForIndex(i));
+    }
+  }
+  CHECK(Cache()->FindBlock(Thread, SentinelZero) == ZeroHost);
+  CHECK(Cache()->FindBlock(Thread, SentinelMax) == MaxHost);
+  CHECK(Cache()->FindBlock(Thread, GuestForIndex(Count - 1)) == HostForIndex(Count - 1));
+
+  // Regression guard: invalidating an entry colliding with L1[0] leaves L1[0] with GuestCode=0
+  // and stale non-zero HostCode. FindBlock(Thread, 0) must still return ZeroHost, never StaleHost.
+  constexpr uint64_t L1ZeroCollidingGuest = 1ULL << 33;
+  const std::array<uint64_t, 1> L1ZeroCollidingPages {L1ZeroCollidingGuest};
+  Cache()->AddBlockMapping(Thread, L1ZeroCollidingGuest, L1ZeroCollidingPages, reinterpret_cast<void*>(0xBAD00000ULL));
+  REQUIRE(HasL1Entry(L1ZeroCollidingGuest, 0xBAD00000ULL));
+  CHECK(Cache()->InvalidateCacheRange(L1ZeroCollidingGuest, 0x1000ULL));
+  CHECK(Cache()->FindBlock(Thread, SentinelZero) == ZeroHost);
+
+  // Replace existing mapping in-place; replacing with nullptr removes from FastL3Table.
+  constexpr uintptr_t UpdatedHost = 0x60006000ULL;
+  {
+    auto lk = Shared->AcquireWriteLock();
+    const std::array<uint64_t, 1> P0 {GuestForIndex(0) & ~0xFFFULL};
+    const std::array<uint64_t, 1> P1 {GuestForIndex(1) & ~0xFFFULL};
+    Shared->AddBlockMapping(GuestForIndex(0), P0, reinterpret_cast<void*>(UpdatedHost), lk);
+    Shared->AddBlockMapping(GuestForIndex(1), P1, nullptr, lk);
+  }
+  {
+    auto lk = Shared->AcquireReadLock();
+    CHECK(Shared->FindHostCodeFast(GuestForIndex(0), lk) == UpdatedHost);
+    CHECK(Shared->FindHostCodeFast(GuestForIndex(1), lk) == 0);
+  }
+
+  // Erase 300 interleaved entries (including sentinels) to exercise backward-shift deletion.
+  {
+    auto lk = Shared->AcquireWriteLock();
+    CHECK(Shared->Erase(SentinelZero, lk));
+    CHECK(Shared->Erase(SentinelMax, lk));
+    for (size_t i = 0; i < Count; i += 2) {
+      CHECK(Shared->Erase(GuestForIndex(i), lk));
+    }
+  }
+  {
+    auto lk = Shared->AcquireReadLock();
+    CHECK(Shared->FindHostCodeFast(SentinelZero, lk) == 0);
+    CHECK(Shared->FindHostCodeFast(SentinelMax, lk) == 0);
+    for (size_t i = 0; i < Count; ++i) {
+      if ((i % 2) == 0) {
+        CHECK(Shared->FindHostCodeFast(GuestForIndex(i), lk) == 0);
+      } else if (i == 1) {
+        // Replaced with nullptr above, so removed from FastL3Table.
+        CHECK(Shared->FindHostCodeFast(GuestForIndex(i), lk) == 0);
+      } else {
+        CHECK(Shared->FindHostCodeFast(GuestForIndex(i), lk) == HostForIndex(i));
+      }
+    }
+  }
+
+  // ClearCache drops FastL3Table and allows clean re-insertion afterwards.
+  {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->ClearCache(lk);
+  }
+  {
+    auto lk = Shared->AcquireReadLock();
+    for (size_t i = 3; i < Count; i += 2) {
+      CHECK(Shared->FindHostCodeFast(GuestForIndex(i), lk) == 0);
+    }
+  }
+  constexpr uint64_t PostClearGuest = 0x777000ULL;
+  constexpr uintptr_t PostClearHost = 0x88800000ULL;
+  const std::array<uint64_t, 1> PostClearPages {0x777000ULL};
+  {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->AddBlockMapping(PostClearGuest, PostClearPages, reinterpret_cast<void*>(PostClearHost), lk);
+  }
+  CHECK(Cache()->FindBlock(Thread, PostClearGuest) == PostClearHost);
+}

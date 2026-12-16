@@ -84,7 +84,19 @@ private:
 };
 
 struct GuestToHostMap {
+  struct FastL3Slot {
+    uint64_t GuestAddr;
+    uintptr_t HostCode;
+  };
+  static_assert(sizeof(FastL3Slot) == 16);
+
   FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
+
+  // Hot L3 flat open-addressed mirror of BlockList (empty sentinel: HostCode == 0).
+  // Invariant: FastL3Data == nullptr iff FastL3Mask == 0; otherwise FastL3Data points
+  // to FastL3Mask + 1 (power of 2 >= 256) slots with strictly <= 50% occupancy.
+  FastL3Slot* FastL3Data {};
+  size_t FastL3Mask {};
 
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
@@ -140,9 +152,36 @@ struct GuestToHostMap {
     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
-    return BlockList
-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
-      .first->second;
+    const auto& Entry = BlockList
+                          .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
+                          .first->second;
+    FastL3Insert(Address, reinterpret_cast<uintptr_t>(HostCode));
+    return Entry;
+  }
+
+  static size_t FastL3Hash(uint64_t Address) {
+    const uint64_t Mixed = (Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL;
+    return static_cast<size_t>(Mixed ^ (Mixed >> 32));
+  }
+
+  [[gnu::always_inline]] inline uintptr_t FindHostCodeFast(uint64_t Address, const LookupCacheReadLockToken&) const {
+    const FastL3Slot* Slots = FastL3Data;
+    const size_t Mask = FastL3Mask;
+    if (!Slots) [[unlikely]] {
+      return 0;
+    }
+    size_t Idx = FastL3Hash(Address) & Mask;
+    while (true) {
+      const FastL3Slot& Slot = Slots[Idx];
+      const uintptr_t Host = Slot.HostCode;
+      if (Host == 0) {
+        return 0;
+      }
+      if (Slot.GuestAddr == Address) {
+        return Host;
+      }
+      Idx = (Idx + 1) & Mask;
+    }
   }
 
   [[gnu::always_inline]] inline const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
@@ -161,7 +200,8 @@ struct GuestToHostMap {
       it->second(it->first.HostLink);
     }
 
-    // Remove from BlockList
+    // Remove from FastL3Table and BlockList
+    FastL3Erase(Address);
     return BlockList.erase(Address) != 0;
   }
 
@@ -202,6 +242,88 @@ struct GuestToHostMap {
   }
 
   void ClearCache(const LookupCacheWriteLockToken&);
+
+private:
+  fextl::vector<FastL3Slot> FastL3Storage;
+  size_t FastL3Count {};
+
+  void FastL3Rehash(size_t NewSize) {
+    fextl::vector<FastL3Slot> NewStorage(NewSize, FastL3Slot {0, 0});
+    const size_t NewMask = NewSize - 1;
+    for (const auto& Old : FastL3Storage) {
+      if (Old.HostCode != 0) {
+        size_t Idx = FastL3Hash(Old.GuestAddr) & NewMask;
+        while (NewStorage[Idx].HostCode != 0) {
+          Idx = (Idx + 1) & NewMask;
+        }
+        NewStorage[Idx] = Old;
+      }
+    }
+    FastL3Storage = std::move(NewStorage);
+    FastL3Data = FastL3Storage.data();
+    FastL3Mask = NewMask;
+  }
+
+  void FastL3Insert(uint64_t Address, uintptr_t HostCode) {
+    if (HostCode == 0) [[unlikely]] {
+      FastL3Erase(Address);
+      return;
+    }
+    if (FastL3Mask == 0 || (FastL3Count + 1) * 2 > FastL3Storage.size()) [[unlikely]] {
+      FastL3Rehash(FastL3Storage.empty() ? 256 : FastL3Storage.size() * 2);
+    }
+    const size_t Mask = FastL3Mask;
+    size_t Idx = FastL3Hash(Address) & Mask;
+    while (true) {
+      auto& Slot = FastL3Data[Idx];
+      if (Slot.HostCode == 0) {
+        Slot = {Address, HostCode};
+        ++FastL3Count;
+        return;
+      }
+      if (Slot.GuestAddr == Address) {
+        Slot.HostCode = HostCode;
+        return;
+      }
+      Idx = (Idx + 1) & Mask;
+    }
+  }
+
+  void FastL3Erase(uint64_t Address) {
+    if (!FastL3Data) {
+      return;
+    }
+    const size_t Mask = FastL3Mask;
+    size_t Hole = FastL3Hash(Address) & Mask;
+    while (true) {
+      const uintptr_t Host = FastL3Data[Hole].HostCode;
+      if (Host == 0) {
+        return;
+      }
+      if (FastL3Data[Hole].GuestAddr == Address) {
+        break;
+      }
+      Hole = (Hole + 1) & Mask;
+    }
+    --FastL3Count;
+    size_t Cur = (Hole + 1) & Mask;
+    while (FastL3Data[Cur].HostCode != 0) {
+      const size_t Home = FastL3Hash(FastL3Data[Cur].GuestAddr) & Mask;
+      if (((Hole - Home) & Mask) < ((Cur - Home) & Mask)) {
+        FastL3Data[Hole] = FastL3Data[Cur];
+        Hole = Cur;
+      }
+      Cur = (Cur + 1) & Mask;
+    }
+    FastL3Data[Hole] = {0, 0};
+  }
+
+  void FastL3Clear() {
+    FastL3Storage = {};
+    FastL3Data = nullptr;
+    FastL3Mask = 0;
+    FastL3Count = 0;
+  }
 };
 
 class LookupCache {
@@ -222,9 +344,9 @@ public:
   }
 
   FEXCORE_PRESERVE_ALL_ATTR uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
-    // Try L1, no lock needed
+    // Try L1, no lock needed (GuestCode == 0 is the empty/invalidated sentinel).
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
-    if (L1Entry.GuestCode == Address) {
+    if (Address != 0 && L1Entry.GuestCode == Address) {
       return L1Entry.HostCode;
     }
 
@@ -236,7 +358,7 @@ public:
       auto lk = Shared->AcquireReadLock();
       LockTime.reset();
 
-      if (!DisableL2Cache()) {
+      if (Address != 0 && !DisableL2Cache()) {
         // Try L2
         const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
         const auto PageOffset = Address & (0x0FFF);
@@ -258,11 +380,19 @@ public:
       }
 
       if (!HostPtr) {
-        // Try L3
-        auto Entry = Shared->FindBlock(Address, lk);
-        if (Entry) {
-          CacheBlockMapping(Address, *Entry, false, lk);
-          HostPtr = Entry->HostCode;
+        // Try L3 via flat open-addressed FastL3Table so FindBlock stays free of AAPCS64
+        // calls and avoids preserve_all q8-q31 prologue/epilogue spills.
+        if (const uintptr_t FastHost = Shared->FindHostCodeFast(Address, lk)) {
+          const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+          if (Address != 0 && Known.GuestCode == Address && Known.HostCode == FastHost) [[likely]] {
+            AddL1Entry(Address, FastHost);
+            if (!DisableL2Cache()) [[unlikely]] {
+              CacheL2MappingSlow(Address, FastHost, lk);
+            }
+          } else {
+            FindBlockColdPopulateSlow(Address, lk);
+          }
+          HostPtr = FastHost;
         }
       }
     }
@@ -474,6 +604,13 @@ private:
   }
 
   FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  FindBlockColdPopulateSlow(uint64_t Address, const LookupCacheReadLockToken& lk) {
+    if (const auto* Entry = Shared->FindBlock(Address, lk)) [[likely]] {
+      CacheBlockMapping(Address, *Entry, false, lk);
+    }
+  }
+
+  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
   EnsureCachedCodePagesSlow(uint64_t Address, const GuestToHostMap::BlockEntry& Entry) {
     for (const auto& CodePage : Entry.CodePages) {
       const uint64_t Page = CodePage >> 12;
@@ -488,13 +625,7 @@ private:
   }
 
   FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
-  ClearL2CacheAndRetry(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
-    ClearL2Cache(lk);
-    CacheBlockMapping(FullAddress, Entry, false, lk);
-  }
-
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
-  CacheL2MappingSlow(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
+  CacheL2MappingSlow(uint64_t FullAddress, uintptr_t HostCode, const LookupCacheBaseLockToken& lk) {
     // Do ful map
     uint64_t Address = FullAddress & (VirtualMemSize - 1);
 
@@ -509,8 +640,11 @@ private:
       uintptr_t NewPageBacking = AllocateBackingForPage();
       if (!NewPageBacking) [[unlikely]] {
         // Couldn't allocate, clear L2 and retry
-        ClearL2CacheAndRetry(FullAddress, Entry, lk);
-        return;
+        ClearL2Cache(lk);
+        NewPageBacking = AllocateBackingForPage();
+        if (!NewPageBacking) [[unlikely]] {
+          return;
+        }
       }
       Pointers[Address] = NewPageBacking;
       LocalPagePointer = NewPageBacking;
@@ -521,10 +655,13 @@ private:
 
     // This silently replaces existing mappings
     BlockPointers[PageOffset].GuestCode = FullAddress;
-    BlockPointers[PageOffset].HostCode = Entry.HostCode;
+    BlockPointers[PageOffset].HostCode = HostCode;
   }
 
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+    if (GuestAddress == 0) [[unlikely]] {
+      return;
+    }
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
     L1Entry.GuestCode = GuestAddress;
     L1Entry.HostCode = HostCode;
@@ -540,7 +677,7 @@ private:
     AddL1Entry(Address, Entry.HostCode);
 
     if (!DisableL2Cache() && !L1Only) [[unlikely]] {
-      CacheL2MappingSlow(Address, Entry, lk);
+      CacheL2MappingSlow(Address, Entry.HostCode, lk);
     }
   }
 
@@ -558,27 +695,25 @@ private:
     return PageMemory + NewBase;
   }
 
-  struct KnownBlockEntry {
-    uint64_t GuestCode;
-    uintptr_t HostCode;
-  };
-  constexpr static size_t KNOWN_CACHED_BLOCKS_ENTRIES = 256; // Must be a power of 2
-  KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
-
-  static size_t KnownBlockIndex(uint64_t Address) {
-    const uint64_t Mixed = (Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL;
-    return static_cast<size_t>(Mixed >> 56);
-  }
-
-  // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
-  fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
-
+  // Hot lookup fields first so they sit alongside `Shared` on the first cache line(s).
   uintptr_t PagePointer;
-  uintptr_t PageMemory;
   uintptr_t L1Pointer;
   uintptr_t L1PointerMask;
+  uint64_t VirtualMemSize {};
+  uint64_t L2L3CacheHits {};
+  FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
+  FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
 
+  uintptr_t PageMemory;
   size_t TotalCacheSize;
+  size_t AllocateOffset {};
+
+  FEXCore::Context::ContextImpl* ctx;
+  size_t CurrentL1Entries = MIN_L1_ENTRIES;
+  std::chrono::steady_clock::time_point LastPeriod {};
+  constexpr static std::chrono::seconds SamplePeriod {1};
+  FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+  FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
 
   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
   // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
@@ -589,19 +724,19 @@ private:
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 
-  size_t AllocateOffset {};
+  struct KnownBlockEntry {
+    uint64_t GuestCode;
+    uintptr_t HostCode;
+  };
+  constexpr static size_t KNOWN_CACHED_BLOCKS_ENTRIES = 1024; // Must be a power of 2
+  static size_t KnownBlockIndex(uint64_t Address) {
+    const uint64_t Mixed = (Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL;
+    return static_cast<size_t>(Mixed >> 54);
+  }
+  static_assert((1ULL << (64 - 54)) == KNOWN_CACHED_BLOCKS_ENTRIES);
 
-  FEXCore::Context::ContextImpl* ctx;
-  uint64_t VirtualMemSize {};
-
-  size_t CurrentL1Entries = MIN_L1_ENTRIES;
-  uint64_t L2L3CacheHits {};
-  std::chrono::steady_clock::time_point LastPeriod {};
-  constexpr static std::chrono::seconds SamplePeriod {1};
-  FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
-  FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
-
-  FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
-  FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
+  // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+  fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+  KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
 };
 } // namespace FEXCore
