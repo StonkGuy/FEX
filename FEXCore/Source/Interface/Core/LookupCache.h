@@ -13,6 +13,7 @@
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -562,7 +563,7 @@ public:
   }
 
 private:
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  __attribute__((noinline)) void
   UpdateDynamicL1StatsSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
     const auto CurrentTime = std::chrono::steady_clock::now();
     const auto Period = CurrentTime - LastPeriod;
@@ -576,14 +577,14 @@ private:
           // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
 
-          CurrentL1Entries <<= 1;
+          CurrentL1Entries = std::min(CurrentL1Entries << 2, MAX_L1_ENTRIES);
           L1PointerMask = CurrentL1Entries - 1;
 
           // Update the thread's L1 pointer mask to increase how much cache it uses.
           // Since we're in C-code, this is safe to update here.
           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
 
-          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
+          // Re-populate our cached entry after clearing L1 for the wider mask.
           AddL1Entry(GuestAddress, HostCode);
         }
       } else if (ScaledHits < static_cast<__uint128_t>(DynamicL1CacheDecreaseCountHeuristic()) * PeriodMs) {
@@ -596,7 +597,7 @@ private:
           size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
           FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
 
-          // Update the thread's L1 pointer mask to increase how much cache it uses.
+          // Update the thread's L1 pointer mask to decrease how much cache it uses.
           // Since we're in C-code, this is safe to update here.
           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
         }
@@ -716,14 +717,14 @@ private:
   FEXCore::Context::ContextImpl* ctx;
   size_t CurrentL1Entries = MIN_L1_ENTRIES;
   std::chrono::steady_clock::time_point LastPeriod {};
-  constexpr static std::chrono::seconds SamplePeriod {1};
+  constexpr static std::chrono::milliseconds SamplePeriod {250};
   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
 
-  // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
-  // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
-  constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
-  constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+  // Start with 32k entries in L1 (512 KiB per thread) to avoid cold ramp-up churn.
+  // Cap at 512k entries (8 MiB per thread) to bound multi-thread RAM and stay L2-friendly.
+  constexpr static size_t MIN_L1_ENTRIES = 32 * 1024;  // Must be a power of 2
+  constexpr static size_t MAX_L1_ENTRIES = 512 * 1024; // Must be a power of 2
 
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
