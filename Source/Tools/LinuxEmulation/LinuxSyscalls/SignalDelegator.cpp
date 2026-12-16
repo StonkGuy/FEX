@@ -1675,7 +1675,11 @@ void SignalDelegator::SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Th
         // which may have unblocked it. Immediately re-apply its blocked mask until no new frame arrives.
         while (!Thread->SignalInfo.DeferredSignalFrames.empty()) {
           const size_t ObservedCount = Thread->SignalInfo.DeferredSignalFrames.size();
-          const uint64_t DeferredMask = GetNewSigMask(Thread->SignalInfo.DeferredSignalFrames.back().Signal);
+          uint64_t DeferredMask = HostMask;
+          for (size_t i = 0; i < ObservedCount; ++i) {
+            DeferredMask |= GetNewSigMask(Thread->SignalInfo.DeferredSignalFrames[i].Signal);
+          }
+          DeferredMask &= ~RequiredMask;
           ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &DeferredMask, nullptr, 8);
           std::atomic_signal_fence(std::memory_order_seq_cst);
           Thread->SignalInfo.CurrentHostSignalMask = DeferredMask;
@@ -1853,7 +1857,7 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
     }
     Thread->SignalInfo.PendingSigSuspendRestore = false;
     Thread->SignalInfo.CurrentHostSignalMaskValid = false;
-    SyncHostSignalMaskDeferred(Thread, RequiredMask, DeferredCountAtEntry, SignalMaskFix());
+    SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry, SignalMaskFix());
   }
   if (Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0 &&
       Thread->SignalInfo.DeferredSignalFrames.empty()) {
