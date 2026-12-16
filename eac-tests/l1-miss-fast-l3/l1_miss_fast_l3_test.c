@@ -409,24 +409,25 @@ static void child_worker(void* raw) {
 }
 
 __attribute__((used)) static void entry_c(void) {
-  u64 map_len = 0x210000ULL;
+  u64 map_len = 0x400000ULL;
   u8* region = (u8*)sc6(SYS_mmap, 0, (i64)map_len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if ((i64)region < 0) {
     out("FAIL: mmap region\nRESULT: FAIL\n");
     sc1(SYS_exit_group, 1);
   }
 
-  // StubA and StubB differ by (1 << 20), colliding in L1 across all dynamic L1 cache sizes (8K..1M).
-  u8* stubA = region + 0x1000;
-  u8* stubB = region + 0x101000;
-  // StubA: jmp *%r11 -> StubB: ret; OR both ret when called separately.
+  // Align a 2 MiB base and flip ((1 << 20) | (1 << 7)) so (Addr ^ (Addr >> 13)) & Mask
+  // collides in L1 across all dynamic L1 cache sizes (8K..1M, max Mask 0xFFFFF).
+  u8* base = (u8*)(((u64)region + 0x1FFFFFULL) & ~0x1FFFFFULL);
+  u8* stubA = base + 0x1000;
+  u8* stubB = base + 0x101080;
   // Use both as plain ret so both `call *stubA` and `call *stubB` enter NoBlock -> LookupExistingBlockFast.
   stubA[0] = 0xC3;
   stubB[0] = 0xC3;
 
-  // Also test chained indirect jump: stubC (`jmp *%r11` -> stubD `ret`, differing by 1 << 20).
-  u8* stubC = region + 0x2000;
-  u8* stubD = region + 0x102000;
+  // Also test chained indirect jump: stubC (`jmp *%r11` -> stubD `ret`, colliding under XOR L1 hash).
+  u8* stubC = base + 0x2000;
+  u8* stubD = base + 0x102080;
   stubC[0] = 0x41;
   stubC[1] = 0xFF;
   stubC[2] = 0xE3; // jmp *%r11

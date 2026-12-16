@@ -148,9 +148,8 @@ struct DispatcherFastLookupFixture {
   }
 
   static bool HasL1Entry(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) {
-    const auto Mask = Thread->LookupCache->GetScaledL1PointerMask() >> 4;
     const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Thread->LookupCache->GetL1Pointer());
-    return L1[GuestAddr & Mask].GuestCode == GuestAddr;
+    return L1[Thread->LookupCache->L1Index(GuestAddr)].GuestCode == GuestAddr;
   }
 
   bool Is64BitMode;
@@ -177,26 +176,27 @@ TEST_CASE("Dispatcher - Fast L3 exit SignalDelegatorConfig covers guard exit and
 TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserve all SRA state") {
   DispatcherFastLookupFixture Fixture(true);
   MappedRegion Region;
-  REQUIRE(Region.Allocate(0x210000ULL, false));
+  REQUIRE(Region.Allocate(0x400000ULL, false));
+  uint8_t* const Base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(Region.Ptr) + 0x1FFFFFULL) & ~uintptr_t {0x1FFFFFULL});
 
   // Block 1 (offset 0x1000): jmp rax (FF E0)
-  // Block 2 (offset 0x101000, aliases Block 1 in L1 across all L1 sizes): hlt (F4)
+  // Block 2 (offset 0x101080, aliases Block 1 under XOR L1 hash (Addr ^ (Addr >> 13))): hlt (F4)
   // Block 3 (offset 0x2000): call rax (FF D0); hlt (F4)
-  // Block 4 (offset 0x102000): ret (C3)
-  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x1000);
-  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x101000);
-  const uint64_t Block3RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x2000);
-  const uint64_t Block4RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x102000);
-  const uint64_t StackTop = reinterpret_cast<uint64_t>(Region.Ptr + 0xF000);
+  // Block 4 (offset 0x102080, aliases Block 3 under XOR L1 hash): ret (C3)
+  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Base + 0x1000);
+  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Base + 0x101080);
+  const uint64_t Block3RIP = reinterpret_cast<uint64_t>(Base + 0x2000);
+  const uint64_t Block4RIP = reinterpret_cast<uint64_t>(Base + 0x102080);
+  const uint64_t StackTop = reinterpret_cast<uint64_t>(Base + 0xF000);
 
-  Region.Ptr[0x1000] = 0xFF;
-  Region.Ptr[0x1001] = 0xE0;
-  Region.Ptr[0x101000] = 0xF4;
+  Base[0x1000] = 0xFF;
+  Base[0x1001] = 0xE0;
+  Base[0x101080] = 0xF4;
 
-  Region.Ptr[0x2000] = 0xFF;
-  Region.Ptr[0x2001] = 0xD0;
-  Region.Ptr[0x2002] = 0xF4;
-  Region.Ptr[0x102000] = 0xC3;
+  Base[0x2000] = 0xFF;
+  Base[0x2001] = 0xD0;
+  Base[0x2002] = 0xF4;
+  Base[0x102080] = 0xC3;
 
   alignas(16) std::array<uint64_t, 64> CallRet1 {};
   alignas(16) std::array<uint64_t, 64> CallRet2 {};
@@ -284,17 +284,18 @@ TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserv
 TEST_CASE("Dispatcher - NoBlock x32 miss backward branch and fast L3 hit preserve all SRA state") {
   DispatcherFastLookupFixture Fixture(false);
   MappedRegion Region;
-  REQUIRE(Region.Allocate(0x210000ULL, true));
+  REQUIRE(Region.Allocate(0x400000ULL, true));
+  uint8_t* const Base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(Region.Ptr) + 0x1FFFFFULL) & ~uintptr_t {0x1FFFFFULL});
 
-  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x1000);
-  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x101000);
-  const uint64_t StackTop = reinterpret_cast<uint64_t>(Region.Ptr + 0xF000);
+  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Base + 0x1000);
+  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Base + 0x101080);
+  const uint64_t StackTop = reinterpret_cast<uint64_t>(Base + 0xF000);
   REQUIRE(Block2RIP < 0x1'0000'0000ULL);
 
   // jmp eax (FF E0) -> hlt (F4)
-  Region.Ptr[0x1000] = 0xFF;
-  Region.Ptr[0x1001] = 0xE0;
-  Region.Ptr[0x101000] = 0xF4;
+  Base[0x1000] = 0xFF;
+  Base[0x1001] = 0xE0;
+  Base[0x101080] = 0xF4;
 
   alignas(16) std::array<uint64_t, 64> CallRet1 {};
   alignas(16) std::array<uint64_t, 64> CallRet2 {};

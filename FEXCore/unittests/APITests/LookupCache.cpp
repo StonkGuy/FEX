@@ -321,7 +321,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
 
   // Evict from L1 with a colliding entry (keeping CachedCodePages populated), then re-hit via L3.
-  const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 20);
+  const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 33);
   const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr));
