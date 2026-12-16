@@ -429,6 +429,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   if (FromSingleStepDispatch) {
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST;
   }
+  if (IsAddressInDispatcher(EntryPC)) {
+    ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_IN_DISPATCHER;
+  }
   if (IsTrapSignal && ThreadObject->SignalInfo.HasTrapSavedHostMask) {
     ContextBackup->sa_mask = ThreadObject->SignalInfo.TrapSavedHostMask;
     ThreadObject->SignalInfo.HasTrapSavedHostMask = false;

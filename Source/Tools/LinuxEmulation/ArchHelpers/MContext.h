@@ -23,6 +23,7 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_SYSCALLINFO_CLEARED = (1U << 1), ///< the guest handler was entered from the C++ half of a syscall: ClearedSyscallInfo is its InSyscallInfo
   CONTEXT_FLAG_DISPATCH_EXIT = (1U << 2),       ///< interrupted at FastLookupExit / dispatcher entry: rt_sigreturn must re-dispatch via AbsoluteLoopTopAddressFillSRA
   CONTEXT_FLAG_DISPATCH_SINGLE_INST = (1U << 3), ///< interrupted during single-step dispatch: preserve x1 = 1 on re-dispatch if RIP unchanged
+  CONTEXT_FLAG_IN_DISPATCHER = (1U << 4),        ///< interrupted inside Dispatcher code: preserve host SP on rt_sigreturn rather than resetting to ReturningStackLocation
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
