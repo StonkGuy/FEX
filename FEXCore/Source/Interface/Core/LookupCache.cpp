@@ -13,6 +13,8 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 
+#include <cstring>
+
 namespace FEXCore {
 GuestToHostMap::GuestToHostMap()
   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
@@ -94,6 +96,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
+  std::memset(KnownCachedBlocks, 0, sizeof(KnownCachedBlocks));
 }
 
 void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
