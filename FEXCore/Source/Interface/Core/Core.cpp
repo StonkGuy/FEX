@@ -869,6 +869,36 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* SyscallHandler, FEXCore::Core::InternalThreadState* Thread,
+                                           fextl::vector<uint64_t>& UnregisteredPages) {
+  if (UnregisteredPages.empty()) {
+    return;
+  }
+  if (UnregisteredPages.size() == 1) {
+    SyscallHandler->MarkGuestExecutableRange(Thread, UnregisteredPages[0], FEXCore::Utils::FEX_PAGE_SIZE);
+    return;
+  }
+
+  std::sort(UnregisteredPages.begin(), UnregisteredPages.end());
+  uint64_t RunStart = UnregisteredPages[0];
+  uint64_t RunLen = FEXCore::Utils::FEX_PAGE_SIZE;
+  for (size_t i = 1; i < UnregisteredPages.size(); ++i) {
+    const uint64_t Page = UnregisteredPages[i];
+    const uint64_t Offset = Page - RunStart;
+    if (Offset < RunLen) {
+      continue;
+    }
+    if (Offset == RunLen) {
+      RunLen += FEXCore::Utils::FEX_PAGE_SIZE;
+    } else {
+      SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
+      RunStart = Page;
+      RunLen = FEXCore::Utils::FEX_PAGE_SIZE;
+    }
+  }
+  SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
+}
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
@@ -899,46 +929,47 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return HostCode;
   }
 
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+  auto [RangeInfo, Region] = (DiskCache.IsReadingDiskCache() || CodeMapWriter) ?
+                               SyscallHandler->QueryExecutableRangeAndFileSection(Thread, GuestRIP) :
+                               HLE::ExecutableRangeAndSection {};
 
-  std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
-  std::optional<DiskCache::CodeHitData> Hit;
+  bool DecoderSetup = false;
+  bool DiskCacheHit = false;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
+  auto& Hit = Thread->LookupCache->DiskCacheHitScratch;
   {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
-    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
-    if (Hit && !DiskCache.IsValidating()) {
-      auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+    DiskCacheHit = DiskCache.Lookup(Thread, RangeInfo, Region, GuestRIP, MaxInst, DiskCacheGuestCodeKey, Hit, DecoderSetup);
+    if (DiskCacheHit && !DiskCache.IsValidating()) {
+      auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
       if (LoadedCode.BlockBegin) {
         // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
         fextl::vector<uint64_t> UnregisteredPages;
         {
           auto rlk = Thread->LookupCache->AcquireReadLock();
-          for (auto& CodePage : Hit->GuestPages) {
+          for (auto& CodePage : Hit.GuestPages) {
             if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
               UnregisteredPages.push_back(CodePage);
             }
           }
         }
-        for (auto CodePage : UnregisteredPages) {
-          // Protect before publishing, see the comment at the JIT path below.
-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-        }
+        // Protect before publishing, see the comment at the JIT path below.
+        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
 
-        LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+        LOGMAN_THROW_A_FMT(Hit.EntryPointRIPs.size() == Hit.EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         // Phase 3: Single write lock around both executable-range publication and block-mapping insertion.
         uintptr_t CachedHostCode = 0;
         {
           auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
-          for (auto& CodePage : Hit->GuestPages) {
-            Thread->LookupCache->AddBlockExecutableRange(Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+          for (auto& CodePage : Hit.GuestPages) {
+            Thread->LookupCache->AddBlockExecutableRange(Hit.EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
           }
 
-          for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
-            void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
-            Thread->LookupCache->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, wlk);
-            if (Hit->EntryPointRIPs[i] == GuestRIP) {
+          for (size_t i = 0; i < Hit.EntryPointRIPs.size(); i++) {
+            void* HostAddr = LoadedCode.BlockBegin + Hit.EntryPointHostOffsets[i];
+            Thread->LookupCache->AddBlockMapping(Hit.EntryPointRIPs[i], Hit.GuestPages, HostAddr, wlk);
+            if (Hit.EntryPointRIPs[i] == GuestRIP) {
               CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
             }
           }
@@ -947,7 +978,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         LOGMAN_THROW_A_FMT(CachedHostCode != 0, "Couldn't find GuestRIP in Disk Cache entrypoints!");
 
         FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheHitCount, 1);
-        Thread->FrontendDecoder->DelayedDisownBuffer();
+        if (DecoderSetup) {
+          Thread->FrontendDecoder->DelayedDisownBuffer();
+        }
 
         Thread->FrontendDecoder->ValidateDisownedOrFree();
         Thread->OpDispatcher->ValidateDisownedOrFree();
@@ -960,6 +993,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
 
+  if (!DecoderSetup) {
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+  }
+
   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
   if (CodePtr == nullptr) {
@@ -969,8 +1006,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return reinterpret_cast<uintptr_t>(CodePtr);
   }
 
-  if (DiskCacheGuestCodeKey && Hit && DiskCache.IsValidating()) {
-    DiskCache.Validate(*DiskCacheGuestCodeKey, *Hit, CompiledCode, Region);
+  if (DiskCacheGuestCodeKey && DiskCacheHit && DiskCache.IsValidating()) {
+    DiskCache.Validate(*DiskCacheGuestCodeKey, Hit, CompiledCode, Region);
   }
 
   // if this ever fires, we need to serialize the offset into disk cache
@@ -1039,9 +1076,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         }
       }
     }
-    for (auto CodePage : UnregisteredPages) {
-      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-    }
+    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
   }
 
   // Phase 2: Disk Cache / CodeMap outside LookupCache lock
@@ -1055,7 +1090,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       fextl::vector<uint8_t> GuestCodeCopy(Length);
       if (FEXCore::Utils::FaultSafeRead::Copy(GuestCodeCopy.data(), reinterpret_cast<const void*>(StartAddr), Length)) {
         std::span<const uint8_t> GuestCode = GuestCodeCopy;
-        DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
+        DiskCache.Store(Thread, RangeInfo, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
       }
     }
 

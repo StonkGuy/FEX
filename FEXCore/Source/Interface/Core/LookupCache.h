@@ -326,6 +326,7 @@ public:
   }
 
   GuestToHostMap* Shared = nullptr;
+  DiskCache::CodeHitData DiskCacheHitScratch {};
 
   // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
   // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.

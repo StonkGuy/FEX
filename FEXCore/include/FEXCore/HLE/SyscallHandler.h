@@ -23,6 +23,11 @@ struct ExecutableRangeInfo {
   bool Writable;
 };
 
+struct ExecutableRangeAndSection {
+  ExecutableRangeInfo Range {};
+  std::optional<ExecutableFileSectionInfo> FileSection;
+};
+
 class SyscallHandler;
 class SourcecodeResolver;
 
@@ -48,6 +53,9 @@ public:
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
+  virtual ExecutableRangeAndSection QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+    return {QueryGuestExecutableRange(Thread, Address), LookupExecutableFileSection(Thread, Address)};
+  }
 
   virtual void PreCompile() {}
 

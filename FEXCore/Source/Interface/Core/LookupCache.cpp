@@ -103,10 +103,12 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
 }
 
 void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+  BlockLinks_mbr.release();
   // Allocate a new pointer from the BlockLinks pma again.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   // All code is gone, clear the block list
   BlockList.clear();
+  CodePages.clear();
 }
 
 } // namespace FEXCore
