@@ -426,6 +426,23 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter
   CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
+
+  // (d) Warm FastL3Table + KnownCachedBlocks hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
+  REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
+  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
+  REQUIRE(HasL2Entry(GuestAddr, HostAddr2));
+  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+  REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr2));
+  {
+    auto lk = Cache()->AcquireReadLock();
+    Cache()->ClearL2Cache(lk);
+  }
+  REQUIRE_FALSE(HasL2Entry(GuestAddr));
+  auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr2);
+  CHECK(HasL1Entry(GuestAddr, HostAddr2));
+  CHECK(HasL2Entry(GuestAddr, HostAddr2));
+  CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
 }
 
 TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, replace, backshift erase, sentinels, and clear") {

@@ -347,7 +347,8 @@ public:
     return (Address ^ (Address >> 13)) & L1PointerMask;
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  // Use standard AAPCS64 here; LookupExistingBlockFast provides the preserve_all boundary for JIT callers.
+  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try L1, no lock needed (GuestCode == 0 is the empty/invalidated sentinel).
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (Address != 0 && L1Entry.GuestCode == Address) {
@@ -384,8 +385,7 @@ public:
       }
 
       if (!HostPtr) {
-        // Try L3 via flat open-addressed FastL3Table so FindBlock stays free of AAPCS64
-        // calls and avoids preserve_all q8-q31 prologue/epilogue spills.
+        // Try L3 via flat open-addressed FastL3Table to avoid BlockList hash-node chasing on misses/populates.
         if (const uintptr_t FastHost = Shared->FindHostCodeFast(Address, lk)) {
           const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
           if (Address != 0 && Known.GuestCode == Address && Known.HostCode == FastHost) [[likely]] {
@@ -608,14 +608,14 @@ private:
     }
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  __attribute__((noinline)) void
   FindBlockColdPopulateSlow(uint64_t Address, const LookupCacheReadLockToken& lk) {
     if (const auto* Entry = Shared->FindBlock(Address, lk)) [[likely]] {
       CacheBlockMapping(Address, *Entry, false, lk);
     }
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  __attribute__((noinline)) void
   EnsureCachedCodePagesSlow(uint64_t Address, const GuestToHostMap::BlockEntry& Entry) {
     for (const auto& CodePage : Entry.CodePages) {
       const uint64_t Page = CodePage >> 12;
@@ -629,7 +629,7 @@ private:
     }
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+  __attribute__((noinline)) void
   CacheL2MappingSlow(uint64_t FullAddress, uintptr_t HostCode, const LookupCacheBaseLockToken& lk) {
     // Do ful map
     uint64_t Address = FullAddress & (VirtualMemSize - 1);
