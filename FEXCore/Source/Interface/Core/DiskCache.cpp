@@ -205,7 +205,7 @@ namespace DiskCache {
           CacheFileMappingSize = MapSize;
         }
       }
-      CacheFileSize = static_cast<uint64_t>(InitialCacheSize);
+      CacheFileSize.store(static_cast<uint64_t>(InitialCacheSize), std::memory_order_release);
     }
 
     this->ReadOnly = ReadOnly;
@@ -337,8 +337,9 @@ namespace DiskCache {
   }
 
   bool IndexedDB::ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
-    if (CacheFileMapping && (ReadOnly || Offset + OutBlob.size() <= BIG_MAPPING_SIZE)) {
-      if (Offset + OutBlob.size() > CacheFileSize) {
+    if (CacheFileMapping && Offset <= CacheFileMappingSize && OutBlob.size() <= CacheFileMappingSize - Offset) {
+      const uint64_t FileSize = CacheFileSize.load(std::memory_order_acquire);
+      if (Offset > FileSize || OutBlob.size() > FileSize - Offset) {
         return false;
       }
       // todo could reduce copies by having a private mapping for relocs, etc
@@ -397,7 +398,7 @@ namespace DiskCache {
 
     // publish new file size for memory-mapped reads
     if (CacheFileMapping) {
-      CacheFileSize = BlobOffset + Blob.size();
+      CacheFileSize.store(BlobOffset + Blob.size(), std::memory_order_release);
     }
 
     return true;
@@ -908,6 +909,11 @@ namespace DiskCache {
     bool StoreInMemory = !FoundInLRU;
     if (EntrySizeWithoutGuestCode > MemoryLRUMaxSize) {
       StoreInMemory = false;
+    } else if (!Writer) {
+      const uint64_t CurSize = MemoryLRUCurrentSize.load(std::memory_order_relaxed);
+      if (CurSize > MemoryLRUMaxSize || EntrySizeWithoutGuestCode > MemoryLRUMaxSize - CurSize) {
+        StoreInMemory = false;
+      }
     }
 
     if (StoreInMemory) {
@@ -917,10 +923,13 @@ namespace DiskCache {
       auto CurrentIndexEntry = LookupLocked(LookupKey, Header.GuestHash, LastFootprintHashed);
       if (CurrentIndexEntry && !CurrentIndexEntry->MemoryBlob) {
         std::lock_guard LRUGuard(MemoryLRULock);
-        MemoryLRU.push_front({LookupKey, Header.GuestHash, LastFootprintHashed, EntrySizeWithoutGuestCode});
-        CurrentIndexEntry->LRUEntry = MemoryLRU.begin();
-        CurrentIndexEntry->MemoryBlob = NewBlobRef;
-        MemoryLRUCurrentSize += EntrySizeWithoutGuestCode;
+        const uint64_t CurSize = MemoryLRUCurrentSize.load(std::memory_order_relaxed);
+        if (Writer || (CurSize <= MemoryLRUMaxSize && EntrySizeWithoutGuestCode <= MemoryLRUMaxSize - CurSize)) {
+          MemoryLRU.push_front({LookupKey, Header.GuestHash, LastFootprintHashed, EntrySizeWithoutGuestCode});
+          CurrentIndexEntry->LRUEntry = MemoryLRU.begin();
+          CurrentIndexEntry->MemoryBlob = NewBlobRef;
+          MemoryLRUCurrentSize += EntrySizeWithoutGuestCode;
+        }
       }
     }
 
