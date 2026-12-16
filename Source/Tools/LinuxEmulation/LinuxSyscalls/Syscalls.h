@@ -253,45 +253,52 @@ public:
     bool OverwroteForceTSO {};
   };
   TrackMmapResult TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot, int flags, int fd,
-                            off_t offset, std::optional<FEXCore::ExecutableFileSectionInfo>& CachedSection);
+                            off_t offset, std::optional<FEXCore::ExecutableFileSectionInfo>& CachedSection,
+                            fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
 
   void AddVirtualPage(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot) override;
   using SyscallMmapInterface::AddVirtualPage;
 
-  VMATracking::VMATouchResult TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
-  void TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
-                   uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutOldForceTSO, bool& OutNewForceTSO);
-  bool TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
-  VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
+  VMATracking::VMATouchResult TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length,
+                                          fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+  struct TrackMremapResult {
+    VMATracking::VMATouchResult DelTouch {};
+    VMATracking::VMATouchResult AddTouch {};
+    bool OldExecutable {};
+    bool OldHasForceTSO {};
+  };
+  TrackMremapResult TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
+                                uint64_t NewAddress, fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+  VMATracking::VMATouchResult TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg,
+                                         uint64_t Length, fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+  VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr,
+                                          fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
 
-  void FlushPendingVMAResources(FEXCore::Core::InternalThreadState* Thread) {
-    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
-    VMATracking.FlushPendingResourceDeletions();
-  }
-
-  void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
+  void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       TM.InvalidateGuestCodeRange(Thread, Base, Length);
-    }
-    if (CheckPendingVMAResources) {
-      FlushPendingVMAResources(Thread);
     }
   }
 
   void InvalidateCodeRangeIfNecessaryOnRemap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, uint64_t NewAddress,
-                                             size_t OldSize, size_t NewSize) {
+                                             size_t OldSize, size_t NewSize, bool InvalidateOld, bool InvalidateNew) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       if (OldAddress != NewAddress) {
-        if (OldSize != 0) {
+        if (InvalidateOld && OldSize != 0) {
           // This also handles the MREMAP_DONTUNMAP case
           TM.InvalidateGuestCodeRange(Thread, OldAddress, OldSize);
         }
+        if (InvalidateNew && NewSize != 0) {
+          TM.InvalidateGuestCodeRange(Thread, NewAddress, NewSize);
+        }
       } else {
-        // If mapping shrunk, flush the unmapped region
-        if (OldSize > NewSize) {
+        // If mapping shrunk, flush the unmapped region; if grown in-place over executable space, flush the target range.
+        if (InvalidateOld && OldSize > NewSize) {
           TM.InvalidateGuestCodeRange(Thread, OldAddress + NewSize, OldSize - NewSize);
+        } else if (InvalidateNew && NewSize != 0) {
+          TM.InvalidateGuestCodeRange(Thread, NewAddress, NewSize);
         }
       }
     }

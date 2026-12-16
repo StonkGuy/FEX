@@ -176,11 +176,12 @@ VMATracking::VMACIterator VMATracking::FindVMAEntry(uint64_t GuestAddr) const {
 }
 
 // Set or Replace mappings in a range with a new mapping
-VMATouchResult VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base,
-                                          uintptr_t Offset, uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec) {
+VMATouchResult VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
+                                          uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec,
+                                          fextl::vector<struct MappedResource>* DeferredDeletions) {
   Mutex.check_lock_owned_by_self_as_write();
 
-  const auto Touched = DeleteVMARange(CTX, Base, Length, ReadImpliesExec, MappedResource);
+  const auto Touched = DeleteVMARange(CTX, Base, Length, ReadImpliesExec, MappedResource, DeferredDeletions);
 
   auto PrevResVMA = MappedResource ? MappedResource->FirstVMA : nullptr;
   auto NextResVMA = PrevResVMA ? PrevResVMA->ResourceNextVMA : nullptr;
@@ -209,7 +210,7 @@ VMATouchResult VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, Mapped
 // Remove mappings in a range, possibly splitting them if needed and
 // freeing their associated MappedResource unless it is equal to PreservedMappedResource
 VMATouchResult VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
-                                           MappedResource* PreservedMappedResource) {
+                                           MappedResource* PreservedMappedResource, fextl::vector<struct MappedResource>* DeferredDeletions) {
   Mutex.check_lock_owned_by_self_as_write();
 
   if (Length == 0) {
@@ -261,8 +262,8 @@ VMATouchResult VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintp
             auto Iter = Current->Resource->Iterator;
             // Defer deletion if the resource has mapped code cache data, so its code buffer
             // outlives code cache invalidation (which runs after the VMA lock is released).
-            if (Current->Resource->MappedFile && Current->Resource->MappedFile->MappedCache) {
-              PendingResourceDeletions.push_back(std::move(*Current->Resource));
+            if (DeferredDeletions && Current->Resource->MappedFile && Current->Resource->MappedFile->MappedCache) {
+              DeferredDeletions->push_back(std::move(*Current->Resource));
             }
             MappedResources.erase(Iter);
           }
@@ -306,11 +307,6 @@ VMATouchResult VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintp
   }
 
   return {TouchedExecutable, TouchedForceTSO};
-}
-
-void VMATracking::FlushPendingResourceDeletions() {
-  Mutex.check_lock_owned_by_self_as_write();
-  PendingResourceDeletions.clear();
 }
 
 // Change flags of mappings in a range and split the mappings if needed
@@ -564,7 +560,8 @@ bool VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 }
 
 // This matches the peculiarities algorithm used in linux ksys_shmdt (linux kernel 5.16, ipc/shm.c)
-SHMDeleteResult VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t Base, bool ReadImpliesExec) {
+SHMDeleteResult VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t Base, bool ReadImpliesExec,
+                                             fextl::vector<struct MappedResource>* DeferredDeletions) {
 
   // Find first VMA at or after Base
   // Iterate until first SHM VMA, with matching offset, get length
@@ -594,8 +591,8 @@ SHMDeleteResult VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uin
       TouchedExecutable |= Entry->second.Prot.IsExecutable(ReadImpliesExec);
       if (ListRemove(&Entry->second)) {
         auto Iter = Entry->second.Resource->Iterator;
-        if (Entry->second.Resource->MappedFile && Entry->second.Resource->MappedFile->MappedCache) {
-          PendingResourceDeletions.push_back(std::move(*Entry->second.Resource));
+        if (DeferredDeletions && Entry->second.Resource->MappedFile && Entry->second.Resource->MappedFile->MappedCache) {
+          DeferredDeletions->push_back(std::move(*Entry->second.Resource));
         }
         MappedResources.erase(Iter);
       }

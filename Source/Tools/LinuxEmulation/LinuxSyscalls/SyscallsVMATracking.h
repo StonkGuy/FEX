@@ -7,6 +7,7 @@
 #include "FEXCore/Core/CodeCache.h"
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include <elf.h>
@@ -133,7 +134,8 @@ struct VMATracking {
   // Returns true if any pre-existing executable VMA in the range was overwritten.
   // - Mutex must be unique_locked before calling
   VMATouchResult TrackVMARange(FEXCore::Context::Context* Ctx, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
-                               uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec);
+                               uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec,
+                               fextl::vector<struct MappedResource>* DeferredDeletions = nullptr);
 
   // Deletes a VMA range provided from tracking.
   // Matches `munmap` semantics, and `mremap` with `MREMAP_DONTUNMAP` flag set.
@@ -141,7 +143,8 @@ struct VMATracking {
   // Returns whether any deleted or trimmed VMA in the range was executable or had ForceTSO metadata.
   // - Mutex must be unique_locked before calling
   VMATouchResult DeleteVMARange(FEXCore::Context::Context* Ctx, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
-                                MappedResource* PreservedMappedResource = nullptr);
+                                MappedResource* PreservedMappedResource = nullptr,
+                                fextl::vector<struct MappedResource>* DeferredDeletions = nullptr);
 
   // Changes the protections tracking for the VMA range provided.
   // Matches `mprotect` semantics.
@@ -153,7 +156,8 @@ struct VMATracking {
   // Matches `shmdt` semantics.
   // - Mutex must be unique_locked before calling
   // Returns the Size of the Shm (or 0 if not found) and whether any deleted VMA was executable.
-  SHMDeleteResult DeleteSHMRegion(FEXCore::Context::Context* Ctx, uintptr_t Base, bool ReadImpliesExec);
+  SHMDeleteResult DeleteSHMRegion(FEXCore::Context::Context* Ctx, uintptr_t Base, bool ReadImpliesExec,
+                                  fextl::vector<struct MappedResource>* DeferredDeletions = nullptr);
 
   // Adds a new `MappedResource` to track.
   inline auto InsertMappedResource(const MRID& mrid, MappedResource Resource) {
@@ -172,18 +176,8 @@ struct VMATracking {
   // - Mutex must be shared_locked before calling
   FEXCore::MappedCodeCacheFile* FindMappedCodeCacheByHostAddress(uintptr_t HostAddr) const;
 
-  bool HasPendingResourceDeletions() const {
-    return !PendingResourceDeletions.empty();
-  }
-
-  // Flush pending MappedResource deletions. This must be called after code
-  // invalidation related to unmapped/remapped memory to avoid memory leaks.
-  // - Mutex must be unique_locked before calling
-  void FlushPendingResourceDeletions();
-
 private:
   MappedResource::ContainerType MappedResources;
-  fextl::vector<MappedResource> PendingResourceDeletions;
 };
 
 
