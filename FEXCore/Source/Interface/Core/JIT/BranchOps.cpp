@@ -310,6 +310,10 @@ DEF_OP(CondJump) {
 DEF_OP(Syscall) {
   SpillStaticRegs(TMP1);
 
+  // The dispatcher continues to the next block, which allocates its own spill slots;
+  // release this block's spill slots first, matching ExitFunction.
+  ResetStack();
+
   // Jump to the syscall dispatch handler. We won't return after this.
   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchSyscallHandler));
   br(TMP1);
@@ -400,6 +404,10 @@ DEF_OP(ThreadRemoveCodeEntry) {
   auto Op = IROp->C<IR::IROp_ThreadRemoveCodeEntry>();
 
   SpillStaticRegs(TMP1);
+
+  // Release this block's spill slots before setting argument registers, as a large
+  // spill frame uses TMP1 (x0 on Linux ARM64).
+  ResetStack();
 
   // Store the new RIP to go to.
   str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
