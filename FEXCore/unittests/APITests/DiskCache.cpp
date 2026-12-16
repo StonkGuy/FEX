@@ -28,6 +28,10 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <optional>
 #include <string>
@@ -98,6 +102,20 @@ void* TestFileMapper(FEXCore::File::File::FileHandleType Handle, uint64_t MapSiz
   ++g_FileMapperCalls;
   g_MappedRegions.push_back({Result, MapSize});
   return Result;
+}
+
+void TestFileUnmapper(void* Addr, uint64_t MapSize) {
+  if (!Addr || MapSize == 0) {
+    return;
+  }
+  std::lock_guard Lock(g_MapperMutex);
+  for (auto It = g_MappedRegions.begin(); It != g_MappedRegions.end(); ++It) {
+    if (It->Addr == Addr) {
+      ::munmap(It->Addr, It->Size);
+      g_MappedRegions.erase(It);
+      return;
+    }
+  }
 }
 
 void UnmapTrackedFileRegions() {
@@ -306,7 +324,7 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
   {
     FEXCore::Config::Initialize();
     ConfigureCommonDiskCacheOptions(BaseDir, "", 0);
-    FEXCore::DiskCache::SetFileMapper(TestFileMapper);
+    FEXCore::DiskCache::SetFileMapper(TestFileMapper, TestFileUnmapper);
 
     FEXCore::SignalDelegator SignalDelegator {};
     FusedTrackingSyscallHandler SyscallHandler;
@@ -392,7 +410,7 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
   {
     FEXCore::Config::Initialize();
     ConfigureCommonDiskCacheOptions(BaseDir, "TestRODB", 1024 * 1024);
-    FEXCore::DiskCache::SetFileMapper(TestFileMapper);
+    FEXCore::DiskCache::SetFileMapper(TestFileMapper, TestFileUnmapper);
 
     FEXCore::SignalDelegator SignalDelegator {};
     FusedTrackingSyscallHandler SyscallHandler;
@@ -403,10 +421,12 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
     CTX->SetSyscallHandler(&SyscallHandler);
     REQUIRE(CTX->InitCore());
 
-    // RWCacheDB (.foz) + TestRODB (.foz + _idx.foz) => at least 3 FileMapper calls.
+    // RWCacheDB (.foz) + TestRODB (.foz + _idx.foz) => at least 3 FileMapper calls,
+    // and _idx.foz must be unmapped immediately after PopulateIndex finishes.
     {
       std::lock_guard Lock(g_MapperMutex);
       CHECK(g_FileMapperCalls >= 3);
+      CHECK(g_MappedRegions.size() < g_FileMapperCalls);
     }
 
     auto* Thread = CTX->CreateThread(nullptr);
@@ -474,9 +494,40 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
     Thread->FrontendDecoder->ValidateDisownedOrFree();
     Thread->OpDispatcher->ValidateDisownedOrFree();
 
+#ifndef _WIN32
+    // Verify DiskCache remains readable in forked child without deadlocking on locks or WorkQueueThread.
+    {
+      CTX->LockBeforeFork(Thread);
+      pid_t Pid = fork();
+      REQUIRE(Pid >= 0);
+      if (Pid == 0) {
+        CTX->UnlockAfterFork(Thread, /*Child=*/true);
+        {
+          auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
+          Thread->LookupCache->ClearCache(wlk);
+        }
+        CTX->CompileRIP(Thread, InlineExtentRIP);
+        const bool Ok = Thread->LookupCache->FindBlock(Thread, InlineExtentRIP) != 0;
+        CTX->DestroyThread(Thread);
+        CTX.reset();
+        _exit(Ok ? 0 : 1);
+      }
+      CTX->UnlockAfterFork(Thread, /*Child=*/false);
+      int Status = 0;
+      REQUIRE(waitpid(Pid, &Status, 0) == Pid);
+      REQUIRE(WIFEXITED(Status));
+      CHECK(WEXITSTATUS(Status) == 0);
+    }
+#endif
+
     CTX->DestroyThread(Thread);
     CTX.reset();
-    FEXCore::DiskCache::SetFileMapper(nullptr);
+    {
+      // All _db.foz and _idx.foz mappings must be cleanly unmapped on teardown.
+      std::lock_guard Lock(g_MapperMutex);
+      CHECK(g_MappedRegions.empty());
+    }
+    FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
     FEXCore::Config::Shutdown();
     UnmapTrackedFileRegions();
   }

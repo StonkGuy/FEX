@@ -74,6 +74,7 @@ namespace DiskCache {
   };
 
   static FileMapperFunc FileMapper = nullptr;
+  static FileUnmapperFunc FileUnmapper = nullptr;
 
   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
     FileName = FOZFileName;
@@ -138,7 +139,7 @@ namespace DiskCache {
   }
 
   bool FOZFile::ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
-    if (FD->PRead(OutBlob.data(), OutBlob.size(), Offset) != (ssize_t)OutBlob.size()) {
+    if (!FD || FD->PRead(OutBlob.data(), OutBlob.size(), Offset) != (ssize_t)OutBlob.size()) {
       return false;
     }
     return true;
@@ -194,20 +195,44 @@ namespace DiskCache {
       return false;
     }
 
+    const ssize_t InitialCacheSize = CacheFOZ.Size();
     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
-    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
-      CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
-      CacheFileSize = CacheFOZ.Size();
+    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1 && InitialCacheSize >= 0) {
+      const uint64_t MapSize = ReadOnly ? static_cast<uint64_t>(InitialCacheSize) : BIG_MAPPING_SIZE;
+      if (MapSize > 0) {
+        CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, MapSize));
+        if (CacheFileMapping) {
+          CacheFileMappingSize = MapSize;
+        }
+      }
+      CacheFileSize = static_cast<uint64_t>(InitialCacheSize);
     }
 
     this->ReadOnly = ReadOnly;
     return true;
   }
 
+  IndexedDB::~IndexedDB() {
+    if (CacheFileMapping && FileUnmapper) {
+      FileUnmapper(CacheFileMapping, CacheFileMappingSize);
+      CacheFileMapping = nullptr;
+      CacheFileMappingSize = 0;
+    }
+  }
+
   void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
     const uint8_t* IndexDataStart = nullptr;
     size_t IndexDataSize = 0;
     fextl::vector<uint8_t> Data;
+    struct ScopedIndexUnmap {
+      const uint8_t* Ptr = nullptr;
+      uint64_t Size = 0;
+      ~ScopedIndexUnmap() {
+        if (Ptr && FileUnmapper) {
+          FileUnmapper(const_cast<uint8_t*>(Ptr), Size);
+        }
+      }
+    } IndexUnmapGuard;
 
     if (ReadOnly && FileMapper) {
       const ssize_t IndexFileSize = IndexFOZ.Size();
@@ -217,6 +242,8 @@ namespace DiskCache {
       File::File::FileHandleType IndexFileHandle = IndexFOZ.GetHandle();
       if (IndexFileHandle != (File::File::FileHandleType)-1) {
         if (const uint8_t* IndexMapping = reinterpret_cast<const uint8_t*>(FileMapper(IndexFileHandle, IndexFileSize))) {
+          IndexUnmapGuard.Ptr = IndexMapping;
+          IndexUnmapGuard.Size = static_cast<uint64_t>(IndexFileSize);
           IndexDataStart = IndexMapping + FOZ_REF_MAGIC_SIZE;
           IndexDataSize = static_cast<size_t>(IndexFileSize) - FOZ_REF_MAGIC_SIZE;
         }
@@ -405,8 +432,9 @@ namespace DiskCache {
     return true;
   }
 
-  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func) {
+  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc UnmapFunc) {
     FileMapper = Func;
+    FileUnmapper = UnmapFunc;
   }
 
   static inline void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
@@ -667,12 +695,30 @@ namespace DiskCache {
     uint64_t MainEntryFootprint;
     fextl::multimap<uint64_t, IndexEntry>::iterator MoreEntriesIt;
     fextl::multimap<uint64_t, IndexEntry>* MapPointer = nullptr;
-    IndexEntry* EntryUnderReview;
+    const IndexEntry* EntryUnderReview = nullptr;
+    IndexedDB* SnapDB = nullptr;
+    uint64_t SnapOffset = 0;
+    uint32_t SnapSize = 0;
+    uint32_t SnapGuestSize = 0;
+    XXH128_hash_t SnapGuestHash {};
+    std::span<const uint32_t> SnapGuestExtents {};
     fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUIter;
     uint64_t CurrentFootprint = 0;
+    auto SnapshotCandidate = [&](const IndexEntry* Entry, uint64_t Footprint) {
+      EntryUnderReview = Entry;
+      SnapDB = Entry->DB;
+      SnapOffset = Entry->Offset;
+      SnapSize = Entry->Size;
+      SnapGuestSize = Entry->GuestSize;
+      SnapGuestHash = Entry->GuestHash;
+      SnapGuestExtents = Entry->GetGuestExtents();
+      BlobRef = Entry->MemoryBlob;
+      LRUIter = Entry->LRUEntry;
+      CurrentFootprint = Footprint;
+    };
     {
-      std::lock_guard Guard(IndexLock);
+      std::shared_lock Guard(IndexLock);
       auto It = Index.find(LookupKey);
       if (It == Index.end()) {
         // definite miss
@@ -686,15 +732,9 @@ namespace DiskCache {
         MoreEntriesIt = It->second.MoreEntries->begin();
       }
       if (MapPointer && MoreEntriesIt != It->second.MoreEntries->end()) {
-        EntryUnderReview = &MoreEntriesIt->second;
-        BlobRef = EntryUnderReview->MemoryBlob;
-        LRUIter = EntryUnderReview->LRUEntry;
-        CurrentFootprint = MoreEntriesIt->first;
+        SnapshotCandidate(&MoreEntriesIt->second, MoreEntriesIt->first);
       } else {
-        EntryUnderReview = &MainEntry;
-        BlobRef = EntryUnderReview->MemoryBlob;
-        LRUIter = EntryUnderReview->LRUEntry;
-        CurrentFootprint = MainEntryFootprint;
+        SnapshotCandidate(&MainEntry, MainEntryFootprint);
         TriedMainEntry = true;
       }
     }
@@ -703,16 +743,13 @@ namespace DiskCache {
     bool Advance = false;
     while (!FoundMatchingHash) {
       if (Advance) {
-        std::lock_guard Guard(IndexLock);
+        std::shared_lock Guard(IndexLock);
 
         EntryUnderReview = nullptr;
         if (MapPointer && MoreEntriesIt != MapPointer->end()) {
           // if the current footprint is also the main entry's footprint, give main entry a shot next
           if (!TriedMainEntry && MoreEntriesIt->first == MainEntryFootprint) {
-            EntryUnderReview = &MainEntry;
-            BlobRef = EntryUnderReview->MemoryBlob;
-            LRUIter = EntryUnderReview->LRUEntry;
-            CurrentFootprint = MainEntryFootprint;
+            SnapshotCandidate(&MainEntry, MainEntryFootprint);
             TriedMainEntry = true;
           } else {
             MoreEntriesIt++;
@@ -723,30 +760,24 @@ namespace DiskCache {
             // ran out
             break;
           } else {
-            EntryUnderReview = &MainEntry;
-            BlobRef = EntryUnderReview->MemoryBlob;
-            LRUIter = EntryUnderReview->LRUEntry;
-            CurrentFootprint = MainEntryFootprint;
+            SnapshotCandidate(&MainEntry, MainEntryFootprint);
             TriedMainEntry = true;
           }
         }
         if (!EntryUnderReview && MapPointer && MoreEntriesIt != MapPointer->end()) {
-          EntryUnderReview = &MoreEntriesIt->second;
-          BlobRef = EntryUnderReview->MemoryBlob;
-          LRUIter = EntryUnderReview->LRUEntry;
-          CurrentFootprint = MoreEntriesIt->first;
+          SnapshotCandidate(&MoreEntriesIt->second, MoreEntriesIt->first);
         }
       }
 
       Advance = true;
 
       // entry not backed by anything right now - todo prune..
-      if (!EntryUnderReview->DB && !BlobRef) {
+      if (!SnapDB && !BlobRef) {
         continue;
       }
 
       // do we have enough room in our live code to even hash GuestSize worth?
-      if (Available < EntryUnderReview->GuestSize) {
+      if (Available < SnapGuestSize) {
         continue;
       }
 
@@ -757,8 +788,7 @@ namespace DiskCache {
       //   }
       // }
       {
-        IndexEntry& Entry = *EntryUnderReview;
-        const auto GuestExtents = Entry.GetGuestExtents();
+        const auto GuestExtents = SnapGuestExtents;
         // only renew the hash if the candidate footprint is different than previous
         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
           XXH3_state_t HashState;
@@ -776,12 +806,12 @@ namespace DiskCache {
           FirstHash = false;
         }
 
-        if (XXH128_isEqual(LiveGuestHash, Entry.GuestHash)) {
+        if (XXH128_isEqual(LiveGuestHash, SnapGuestHash)) {
           FoundMatchingHash = true;
           break;
         } else if (Validation) {
-          fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
-          if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
+          fextl::vector<uint8_t> GuestCode(SnapGuestSize);
+          if (SnapSize >= SnapGuestSize && SnapDB && SnapDB->ReadCacheBlob(SnapOffset + SnapSize - SnapGuestSize, GuestCode)) {
             const uint8_t* CachedGuest = GuestCode.data();
             const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
             uint64_t DiffCount = 0;
@@ -813,7 +843,7 @@ namespace DiskCache {
               LogMan::Msg::IFmt("DiskCache: lookup guest hash mismatch key={}-{:x} gsize={}, ndiff={}, first diff: offset={} "
                                 "live=[{:02x}] "
                                 "cached=[{:02x}]",
-                                KeyPrefix, *GuestCodeKey, Entry.GuestSize, DiffCount, DiffOffset, LiveDump, CacheDump);
+                                KeyPrefix, *GuestCodeKey, SnapGuestSize, DiffCount, DiffOffset, LiveDump, CacheDump);
             } else {
               LogMan::Msg::IFmt("DiskCache: guest hash mismatch but no diff?");
             }
@@ -826,8 +856,7 @@ namespace DiskCache {
       return false;
     }
 
-    IndexEntry& Entry = *EntryUnderReview;
-    const auto GuestExtents = Entry.GetGuestExtents();
+    const auto GuestExtents = SnapGuestExtents;
     for (size_t i = 0; i + 1 < GuestExtents.size(); i += 2) {
       if (GuestExtents[i + 1] == 0) {
         continue;
@@ -842,7 +871,7 @@ namespace DiskCache {
     }
 
     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
-    uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
+    uint32_t EntrySizeWithoutGuestCode = SnapSize - SnapGuestSize;
     HitData.Blob.resize(EntrySizeWithoutGuestCode);
     uint32_t BlobOffset = 0;
     bool FoundInLRU = false;
@@ -855,7 +884,7 @@ namespace DiskCache {
         // LogMan::Msg::IFmt("lru hit! {}", MemoryLRUCurrentSize);
         MemoryLRU.splice(MemoryLRU.begin(), MemoryLRU, *LRUIter);
       }
-    } else if (!Entry.DB->ReadCacheBlob(Entry.Offset, {HitData.Blob.data(), EntrySizeWithoutGuestCode})) {
+    } else if (!SnapDB || !SnapDB->ReadCacheBlob(SnapOffset, {HitData.Blob.data(), EntrySizeWithoutGuestCode})) {
       return false;
     }
 
@@ -872,7 +901,7 @@ namespace DiskCache {
       return false;
     }
 
-    if (Entry.GuestSize != Header.GuestSize || !XXH128_isEqual(Header.GuestHash, Entry.GuestHash)) {
+    if (SnapGuestSize != Header.GuestSize || !XXH128_isEqual(Header.GuestHash, SnapGuestHash)) {
       return false;
     }
 
@@ -1320,14 +1349,33 @@ namespace DiskCache {
 
 #ifndef _WIN32
   void DiskCache::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
-    // Nothing to do for now.
+    IndexLock.lock();
+    MemoryLRULock.lock();
   }
 
   void DiskCache::UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
     if (Child) {
-      // Diskcache thread is dead, just disable entirely.
-      ReadingDiskCache = false;
+      MemoryLRULock.StealAndDropActiveLocks();
+      IndexLock.StealAndDropActiveLocks();
       WritingDiskCache = false;
+      if (Writer) {
+        Writer->ResetAfterFork();
+        Writer.reset();
+      }
+      if (RWCacheDB) {
+        // Never retain writable cache/index FDs in child; mapped RW regions/memory LRU remain readable.
+        RWCacheDB->CloseFDsAfterFork(true);
+      }
+      for (auto& RODB : ROCacheDBs) {
+        if (RODB) {
+          RODB->CloseFDsAfterFork(RODB->HasFileMapping());
+        }
+      }
+      const bool HasReadableRW = RWCacheDB && (RWCacheDB->HasFileMapping() || MemoryLRUCurrentSize.load(std::memory_order_relaxed) > 0);
+      ReadingDiskCache = !ROCacheDBs.empty() || HasReadableRW;
+    } else {
+      MemoryLRULock.unlock();
+      IndexLock.unlock();
     }
   }
 #endif

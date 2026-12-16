@@ -9,6 +9,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/File.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/WorkQueueThread.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <stdint.h>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <span>
 #include <xxhash.h>
@@ -186,6 +188,11 @@ namespace DiskCache {
     bool ReadAll(fextl::vector<uint8_t>& Out); // from first blob
     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
+#ifndef _WIN32
+    void CloseAfterFork() {
+      FD.reset();
+    }
+#endif
 
   private:
     static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
@@ -197,6 +204,7 @@ namespace DiskCache {
 
   class IndexedDB {
   public:
+    ~IndexedDB();
     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
@@ -205,6 +213,20 @@ namespace DiskCache {
     bool Full() const {
       return MaxSizeReached;
     }
+    bool HasFileMapping() const {
+      return CacheFileMapping != nullptr;
+    }
+#ifndef _WIN32
+    void CloseFDsAfterFork(bool CloseCacheFD) {
+      IndexFOZ.CloseAfterFork();
+      if (CloseCacheFD) {
+        CacheFOZ.CloseAfterFork();
+      }
+      if (CloseCacheFD && !ReadOnly) {
+        ReadOnly = true;
+      }
+    }
+#endif
 
   private:
     // stores run on the Writer, so returning quick isn't as important
@@ -213,7 +235,8 @@ namespace DiskCache {
 
     FOZFile CacheFOZ;
     uint8_t* CacheFileMapping = nullptr;
-    std::atomic<uint64_t> CacheFileSize;
+    uint64_t CacheFileMappingSize = 0;
+    std::atomic<uint64_t> CacheFileSize {};
     FOZFile IndexFOZ;
     bool ReadOnly = false;
     bool MaxSizeReached = false;
@@ -262,13 +285,13 @@ namespace DiskCache {
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
     fextl::unique_ptr<IndexedDB> RWCacheDB;
     Index Index;
-    std::mutex IndexLock;
+    FEXCore::ForkableSharedMutex IndexLock;
     bool FoundMetadata = false;
     struct CacheStoreWorkItem;
 
     struct PruneMemoryLRUWorkItem;
     std::atomic<uint64_t> MemoryLRUCurrentSize {};
-    std::mutex MemoryLRULock;
+    FEXCore::ForkableUniqueMutex MemoryLRULock;
     fextl::list<MemoryLRUKey> MemoryLRU;
 
     // the Writer holds references to all this stuff above and needs to be last

@@ -203,6 +203,12 @@ static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uin
   return Result;
 }
 
+static void DiskCacheFileUnmapper(void* Addr, uint64_t MapSize) {
+  if (Addr && MapSize > 0) {
+    FEXCore::Allocator::munmap(Addr, MapSize);
+  }
+}
+
 bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
   int FD {-1};
 
@@ -539,7 +545,7 @@ int main(int argc, char** argv, char** const envp) {
   // Setup Thread handlers, so FEXCore can create threads.
   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
 
-  FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper);
+  FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper, DiskCacheFileUnmapper);
 
   auto MemoryRegions = FEX::Allocator::InitMemoryRegions(Loader.Is64BitMode());
   auto Allocator = FEX::Allocator::InitAllocator(Loader.Is64BitMode());

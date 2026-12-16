@@ -457,9 +457,6 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
 
 #ifndef _WIN32
 void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
-  DiskCache.UnlockAfterFork(LiveThread, Child);
-  Allocator::UnlockAfterFork(LiveThread, Child);
-
   Profiler::PostForkAction(Child);
   if (Child) {
     if (CodeMapWriter) {
@@ -469,6 +466,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     if (Config.StrictInProcessSplitLocks) {
       StrictSplitLockMutex = 0;
     }
+    Allocator::UnlockAfterFork(LiveThread, true);
+    DiskCache.UnlockAfterFork(LiveThread, true);
     CodeBufferListLock.StealAndDropActiveLocks();
     SharedCodeBufferManager::UnlockAfterFork(true);
     CodeInvalidationMutex.StealAndDropActiveLocks();
@@ -476,6 +475,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     if (Config.StrictInProcessSplitLocks) {
       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
     }
+    Allocator::UnlockAfterFork(LiveThread, false);
+    DiskCache.UnlockAfterFork(LiveThread, false);
     CodeBufferListLock.unlock();
     SharedCodeBufferManager::UnlockAfterFork(false);
     CodeInvalidationMutex.unlock();
@@ -483,16 +484,15 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
 }
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
-  // Lock order: CodeInvalidationMutex -> SharedCodeBufferManager::Lock -> CodeBufferListLock -> Allocator -> StrictSplitLock -> DiskCache
+  // Lock order: CodeInvalidationMutex -> SharedCodeBufferManager::Lock -> CodeBufferListLock -> DiskCache -> Allocator -> StrictSplitLock
   CodeInvalidationMutex.lock();
   SharedCodeBufferManager::LockBeforeFork();
   CodeBufferListLock.lock();
+  DiskCache.LockBeforeFork(Thread);
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
   }
-
-  DiskCache.LockBeforeFork(Thread);
 }
 #endif
 
