@@ -136,14 +136,14 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange len
 TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange small and multi-page ranges") {
   const std::array<uint64_t, 1> P1 {0x10000ULL};
   const std::array<uint64_t, 1> P2 {0x20000ULL};
-  const std::array<uint64_t, 1> P3 {0x30000ULL};
+  const std::array<uint64_t, 1> P3 {0x21000ULL};
   const std::array<uint64_t, 1> P4 {0x40000ULL};
   const std::array<uint64_t, 1> P5 {0x50000ULL};
   const std::array<uint64_t, 2> PMulti {0x60000ULL, 0x61000ULL};
 
   InsertAndCacheInL1L2(0x10010ULL, P1, 0x210000ULL);
   InsertAndCacheInL1L2(0x20020ULL, P2, 0x220000ULL);
-  InsertAndCacheInL1L2(0x30030ULL, P3, 0x230000ULL);
+  InsertAndCacheInL1L2(0x21030ULL, P3, 0x230000ULL);
   InsertAndCacheInL1L2(0x40040ULL, P4, 0x240000ULL);
   InsertAndCacheInL1L2(0x50050ULL, P5, 0x250000ULL);
   InsertAndCacheInL1L2(0x60060ULL, PMulti, 0x260000ULL);
@@ -155,8 +155,8 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange sma
   CHECK(Cache()->InvalidateCacheRange(0x20000ULL, 0x2000ULL));
   CHECK_FALSE(HasL1Entry(0x20020ULL));
   CHECK_FALSE(HasL2Entry(0x20020ULL));
-  CHECK_FALSE(HasL1Entry(0x30030ULL));
-  CHECK_FALSE(HasL2Entry(0x30030ULL));
+  CHECK_FALSE(HasL1Entry(0x21030ULL));
+  CHECK_FALSE(HasL2Entry(0x21030ULL));
   CHECK(HasL2Entry(0x10010ULL, 0x210000ULL));
   CHECK(HasL2Entry(0x40040ULL, 0x240000ULL));
   CHECK(HasL2Entry(0x50050ULL, 0x250000ULL));
@@ -310,6 +310,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   // Populate only Shared L3 (bypassing thread-local L1/L2).
   {
     auto lk = Cache()->Shared->AcquireWriteLock();
+    Cache()->Shared->AddBlockExecutableRange(std::array {GuestAddr}, 0x90000ULL, FEXCore::Utils::FEX_PAGE_SIZE, lk);
     Cache()->Shared->AddBlockMapping(GuestAddr, Pages, reinterpret_cast<void*>(HostAddr), lk);
   }
   REQUIRE_FALSE(HasL1Entry(GuestAddr));

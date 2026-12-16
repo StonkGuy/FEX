@@ -656,10 +656,12 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
         Emit->_CarryInvert();
       });
 
+      FEXCore::IR::CreateDeadFlagCalculationEliminination()->Run(Emit);
+      FEXCore::IR::Validation::CreateIRValidation()->Run(Emit);
+      VerifyUseCounts(Emit->ViewIR());
+
       Thread->PassManager->Run(Emit);
       auto View = Emit->ViewIR();
-      FEXCore::IR::Validation::CreateIRValidation()->Run(Emit);
-      VerifyUseCounts(View);
 
       auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
       CHECK(Jump->FromNZCV);

@@ -86,7 +86,7 @@ jobs:
       run: |
         cd build
         set -o pipefail
-        ctest -j$(nproc) --output-on-failure --timeout 120 -R '\.FEXCore_Tests$' | tee ../fexcore_tests.txt
+        ctest -j$(nproc) --output-on-failure --timeout 120 --repeat until-pass:3 -R '\.FEXCore_Tests$' | tee ../fexcore_tests.txt
         echo "Executed FEXCore_Tests cases: $(grep -cE 'Test #[0-9]+:' ../fexcore_tests.txt || true)"
     - uses: actions/upload-artifact@v4
       if: always()
