@@ -167,24 +167,26 @@ __attribute__((used)) const u64 kExpectedGPRs[16] = {
   0xffff000111122223ULL, // r15
 };
 
-__attribute__((used, aligned(16))) const u64 kCanaryXMM[32] = {
-  0x0101020203030404ULL, 0xf1f1f2f2f3f3f4f4ULL,
-  0x1111222233334444ULL, 0xe1e1e2e2e3e3e4e4ULL,
-  0x2121323243435454ULL, 0xd1d1e2e2f3f30404ULL,
-  0x3131424253536464ULL, 0xc1c1d2d2e3e3f4f4ULL,
-  0x4141525263637474ULL, 0xb1b1c2c2d3d3e4e4ULL,
-  0x5151626273738484ULL, 0xa1a1b2b2c3c3d4d4ULL,
-  0x6161727283839494ULL, 0x9191a2a2b3b3c4c4ULL,
-  0x717182829393a4a4ULL, 0x81819292a3a3b4b4ULL,
-  0x0123456789abcdefULL, 0xfedcba9876543210ULL,
-  0x123456789abcdef0ULL, 0xedcba9876543210fULL,
-  0x23456789abcdef01ULL, 0xdcba9876543210feULL,
-  0x3456789abcdef012ULL, 0xcba9876543210fedULL,
-  0x456789abcdef0123ULL, 0xba9876543210fedcULL,
-  0x56789abcdef01234ULL, 0xa9876543210fedcbULL,
-  0x6789abcdef012345ULL, 0x9876543210fedcbaULL,
-  0x789abcdef0123456ULL, 0x876543210fedcba9ULL,
+#define U128_C(lo, hi) (((u128)(hi) << 64) | (u128)(lo))
+__attribute__((used, aligned(16))) const u128 kCanaryXMM[16] = {
+  U128_C(0x0101020203030404ULL, 0xf1f1f2f2f3f3f4f4ULL),
+  U128_C(0x1111222233334444ULL, 0xe1e1e2e2e3e3e4e4ULL),
+  U128_C(0x2121323243435454ULL, 0xd1d1e2e2f3f30404ULL),
+  U128_C(0x3131424253536464ULL, 0xc1c1d2d2e3e3f4f4ULL),
+  U128_C(0x4141525263637474ULL, 0xb1b1c2c2d3d3e4e4ULL),
+  U128_C(0x5151626273738484ULL, 0xa1a1b2b2c3c3d4d4ULL),
+  U128_C(0x6161727283839494ULL, 0x9191a2a2b3b3c4c4ULL),
+  U128_C(0x717182829393a4a4ULL, 0x81819292a3a3b4b4ULL),
+  U128_C(0x0123456789abcdefULL, 0xfedcba9876543210ULL),
+  U128_C(0x123456789abcdef0ULL, 0xedcba9876543210fULL),
+  U128_C(0x23456789abcdef01ULL, 0xdcba9876543210feULL),
+  U128_C(0x3456789abcdef012ULL, 0xcba9876543210fedULL),
+  U128_C(0x456789abcdef0123ULL, 0xba9876543210fedcULL),
+  U128_C(0x56789abcdef01234ULL, 0xa9876543210fedcbULL),
+  U128_C(0x6789abcdef012345ULL, 0x9876543210fedcbaULL),
+  U128_C(0x789abcdef0123456ULL, 0x876543210fedcba9ULL),
 };
+#undef U128_C
 
 __asm__(
   ".text\n"
@@ -370,9 +372,8 @@ static int verify_probe(void* stubA, void* stubB, const char* label) {
       return 0;
     }
   }
-  const u128* exp_xmm = (const u128*)kCanaryXMM;
   for (int i = 0; i < 16; ++i) {
-    if (xmms[i] != exp_xmm[i]) {
+    if (xmms[i] != kCanaryXMM[i]) {
       out("FAIL ");
       out(label);
       out(" xmm mismatch\n");
@@ -487,8 +488,9 @@ __attribute__((used)) static void entry_c(void) {
         struct timespec ts = {0, 20000};
         (void)sc3(SYS_nanosleep, (i64)&ts, 0, 0);
       }
-      while (__atomic_load_n(&ctid, __ATOMIC_ACQUIRE) != 0) {
-        (void)sc4(SYS_futex, (i64)&ctid, FUTEX_WAIT, (i64)ctid, 0);
+      u32 cur;
+      while ((cur = __atomic_load_n(&ctid, __ATOMIC_ACQUIRE)) != 0) {
+        (void)sc4(SYS_futex, (i64)&ctid, FUTEX_WAIT, (i64)cur, 0);
       }
 
       check(args.ok == 1, "child_fast_l3_under_tgkill_and_invalidation");
