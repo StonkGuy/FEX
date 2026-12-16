@@ -1641,21 +1641,36 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
       return -EINVAL;
     }
 
+    uint64_t NewMask {};
+    if (how == SIG_BLOCK) {
+      NewMask = OldSet | SetVal;
+    } else if (how == SIG_UNBLOCK) {
+      NewMask = OldSet & ~SetVal;
+    } else {
+      NewMask = SetVal;
+    }
+
+    const uint64_t RequiredMask = RequiredSignalsMask.load(std::memory_order_relaxed);
+    if (NewMask == OldSet && SignalMaskFix() && Thread->SignalInfo.CurrentHostSignalMaskValid &&
+        (NewMask & ~RequiredMask) == Thread->SignalInfo.CurrentHostSignalMask &&
+        (how == SIG_BLOCK || (Thread->SignalInfo.PendingSignals & ~NewMask) == 0)) {
+      if (Thread->Thread->CurrentFrame->SignalHandlerRefCounter != 0) {
+        SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::ProcMask, how, RawSet, OldSet);
+      }
+      if (oldset) {
+        *oldset = OldSet;
+      }
+      return 0;
+    }
+
     // Defer async signals across the mask + SYS_rt_sigprocmask update so an arriving handler cannot
     // observe a half-updated mask or restore a stale Top.SigMask / CurrentHostSignalMask.
     const size_t DeferredCountAtEntry = Thread->SignalInfo.DeferredSignalFrames.size();
     {
       FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
 
-      if (how == SIG_BLOCK) {
-        Thread->SignalInfo.CurrentSignalMask.Val |= SetVal;
-      } else if (how == SIG_UNBLOCK) {
-        Thread->SignalInfo.CurrentSignalMask.Val &= ~SetVal;
-      } else {
-        Thread->SignalInfo.CurrentSignalMask.Val = SetVal;
-      }
-
-      SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry, SignalMaskFix());
+      Thread->SignalInfo.CurrentSignalMask.Val = NewMask;
+      SyncHostSignalMaskDeferred(Thread, RequiredMask, DeferredCountAtEntry, SignalMaskFix());
     }
     if (Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0 &&
         Thread->SignalInfo.DeferredSignalFrames.empty()) {

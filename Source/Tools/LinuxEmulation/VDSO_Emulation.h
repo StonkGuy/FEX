@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <time.h>
 
 namespace FEXCore::Core {
 struct InternalThreadState;
@@ -38,5 +39,8 @@ void UnloadVDSOMapping(FEXCore::Core::InternalThreadState* Thread, FEX::HLE::Sys
 uint64_t GetVSyscallEntry(const void* VDSOBase);
 
 const std::span<FEXCore::IR::ThunkDefinition> GetVDSOThunkDefinitions(bool Is64Bit);
+using ClockGetTimeFn = int (*)(clockid_t, struct timespec*);
+ClockGetTimeFn GetHostClockGetTime();
+
 const VDSOEntrypoints& GetVDSOSymbols();
 } // namespace FEX::VDSO

@@ -11,6 +11,9 @@ $end_info$
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/PtraceEmu.h"
 #include "LinuxSyscalls/SignalTrace.h"
+#include "VDSO_Emulation.h"
+
+#include <time.h>
 
 #include <errno.h>
 #include <sys/socket.h>
@@ -514,7 +517,16 @@ namespace x64 {
     REGISTER_SYSCALL_IMPL_X64(timer_settime, SyscallPassthrough4<SYSCALL_DEF(timer_settime)>);
     REGISTER_SYSCALL_IMPL_X64(timer_gettime, SyscallPassthrough2<SYSCALL_DEF(timer_gettime)>);
     REGISTER_SYSCALL_IMPL_X64(clock_settime, SyscallPassthrough2<SYSCALL_DEF(clock_settime)>);
-    REGISTER_SYSCALL_IMPL_X64(clock_gettime, SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>);
+    REGISTER_SYSCALL_IMPL_X64(
+      clock_gettime, [](FEXCore::Core::CpuStateFrame* Frame, clockid_t clk_id, struct timespec* tp) -> uint64_t {
+        if (tp != nullptr && (clk_id == CLOCK_REALTIME || clk_id == CLOCK_MONOTONIC || clk_id == CLOCK_REALTIME_COARSE ||
+                               clk_id == CLOCK_MONOTONIC_COARSE || clk_id == CLOCK_BOOTTIME)) {
+          if (auto* Fn = FEX::VDSO::GetHostClockGetTime()) {
+            return static_cast<uint64_t>(static_cast<int64_t>(Fn(clk_id, tp)));
+          }
+        }
+        return SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>(Frame, static_cast<uint64_t>(clk_id), reinterpret_cast<uint64_t>(tp));
+      });
     REGISTER_SYSCALL_IMPL_X64(clock_getres, SyscallPassthrough2<SYSCALL_DEF(clock_getres)>);
     REGISTER_SYSCALL_IMPL_X64(clock_nanosleep, SyscallPassthrough4<SYSCALL_DEF(clock_nanosleep)>);
     REGISTER_SYSCALL_IMPL_X64(mq_open, SyscallPassthrough4<SYSCALL_DEF(mq_open)>);

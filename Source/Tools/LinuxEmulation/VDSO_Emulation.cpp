@@ -900,6 +900,10 @@ const std::span<FEXCore::IR::ThunkDefinition> GetVDSOThunkDefinitions(bool Is64B
   return std::span(VDSODefinitions.begin(), VDSODefinitions.end() - (Is64Bit ? 0 : 1));
 }
 
+ClockGetTimeFn GetHostClockGetTime() {
+  return VDSOHandlers::ClockGetTimePtr;
+}
+
 const VDSOEntrypoints& GetVDSOSymbols() {
   return VDSOPointers;
 }
