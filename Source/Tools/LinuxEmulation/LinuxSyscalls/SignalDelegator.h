@@ -250,7 +250,28 @@ private:
     return (Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
             Address < Config.FastLookupInterruptFaultEnd) ||
            (Config.FastLookupMissBranchAddress && Address >= Config.FastLookupMissBranchAddress &&
-            Address < Config.FastLookupMissBranchAddress + 4);
+            Address < Config.FastLookupMissBranchAddress + 4) ||
+           (Config.ExitFunctionLinkerFaultAddress && Address >= Config.ExitFunctionLinkerFaultAddress &&
+            Address < Config.ExitFunctionLinkerFaultEnd) ||
+           (Config.CompileSingleStepFaultAddress && Address >= Config.CompileSingleStepFaultAddress &&
+            Address < Config.CompileSingleStepFaultEnd);
+  }
+
+  bool IsAddressInLiveDispatcherLoop(uint64_t Address) const {
+    return (Config.AbsoluteLoopTopAddressEnd && Address >= Config.AbsoluteLoopTopAddress &&
+            Address < Config.AbsoluteLoopTopAddressEnd) ||
+           (Config.PostSyscallL1LookupEnd && Address >= Config.PostSyscallL1LookupAddress &&
+            Address < Config.PostSyscallL1LookupEnd);
+  }
+
+  bool IsAddressInFillSRADispatchEntry(uint64_t Address) const {
+    return Address == Config.AbsoluteLoopTopAddressFillSRA ||
+           (Config.AbsoluteLoopTopFillSRAInterruptFault && Address == Config.AbsoluteLoopTopFillSRAInterruptFault);
+  }
+
+  bool IsAddressInDispatcherF64Helpers(uint64_t Address) const {
+    return Config.DispatcherF64HelpersBegin && Address >= Config.DispatcherF64HelpersBegin &&
+           Address < Config.DispatcherF64HelpersEnd;
   }
 
   /*

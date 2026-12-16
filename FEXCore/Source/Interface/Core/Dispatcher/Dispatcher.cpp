@@ -98,6 +98,11 @@ void Dispatcher::EmitDispatcher() {
 #ifndef _WIN32
   {
     // Re-armed by rt_sigreturn when more deferred signals or a deferred pause remain pending.
+    // Skip the interrupt check when ENTRY_FILL_SRA_SINGLE_INST_REG != 0 (SMC single-step retry)
+    // so a queued deferred signal cannot fault here and drop the single-step request.
+    ARMEmitter::ForwardLabel l_SkipInterruptCheck;
+    (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &l_SkipInterruptCheck);
+    AbsoluteLoopTopFillSRAInterruptFault = GetCursorAddress<uint64_t>();
     constexpr size_t InterruptPageOffset =
       offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
     if constexpr (InterruptPageOffset <= 32760) {
@@ -105,6 +110,7 @@ void Dispatcher::EmitDispatcher() {
     } else {
       str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
     }
+    (void)Bind(&l_SkipInterruptCheck);
   }
 #endif
 
@@ -256,6 +262,7 @@ void Dispatcher::EmitDispatcher() {
       }
     }
   }
+  AbsoluteLoopTopAddressEnd = GetCursorAddress<uint64_t>();
 
   {
     ThreadStopHandlerAddressSpillSRA = GetCursorAddress<uint64_t>();
@@ -322,27 +329,28 @@ void Dispatcher::EmitDispatcher() {
 
   {
     ExitFunctionLinkerAddress = GetCursorAddress<uint64_t>();
-    EmitSignalGuardedRegion([&]() {
-      SpillStaticRegs(TMP1);
+    EmitSignalGuardEnter();
+    SpillStaticRegs(TMP1);
 
-      mov(ARMEmitter::XReg::x0, STATE);
-      mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
+    mov(ARMEmitter::XReg::x0, STATE);
+    mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
 
-      ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionLink));
-      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-        GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
-      } else {
-        blr(ARMEmitter::Reg::r2);
-      }
+    ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionLink));
+    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+      GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
+    } else {
+      blr(ARMEmitter::Reg::r2);
+    }
 
-      if (!TMP_ABIARGS) {
-        mov(TMP1, ARMEmitter::XReg::x0);
-      }
+    if (!TMP_ABIARGS) {
+      mov(TMP1, ARMEmitter::XReg::x0);
+    }
 
-      FillStaticRegs();
-    });
-
+    FillStaticRegs();
+    ExitFunctionLinkerFaultAddress = GetCursorAddress<uint64_t>();
+    (void)EmitSignalGuardExit();
     br(TMP1);
+    ExitFunctionLinkerFaultEnd = GetCursorAddress<uint64_t>();
   }
 
   // Need to create the block
@@ -441,42 +449,7 @@ void Dispatcher::EmitDispatcher() {
     } else
 #endif
     {
-      EmitSignalGuardedRegion([&]() {
-        SpillStaticRegs(TMP1);
-
-        if (!TMP_ABIARGS) {
-          mov(ARMEmitter::XReg::x2, RipReg);
-        }
-
-        ldr(ARMEmitter::XReg::x0, &l_CTX);
-        mov(ARMEmitter::XReg::x1, STATE);
-        // x2 contains guest RIP
-        mov(ARMEmitter::XReg::x3, 0);
-        ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
-
-        if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-          GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r4);
-        } else {
-          blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
-        }
-
-        // Result is now in x0
-        if (!TMP_ABIARGS) {
-          mov(TMP1, ARMEmitter::XReg::x0);
-        }
-
-        FillStaticRegs();
-      });
-
-      // Jump to the compiled block
-      br(TMP1);
-    }
-  }
-
-  {
-    (void)Bind(&CompileSingleStep);
-
-    EmitSignalGuardedRegion([&]() {
+      EmitSignalGuardEnter();
       SpillStaticRegs(TMP1);
 
       if (!TMP_ABIARGS) {
@@ -486,12 +459,13 @@ void Dispatcher::EmitDispatcher() {
       ldr(ARMEmitter::XReg::x0, &l_CTX);
       mov(ARMEmitter::XReg::x1, STATE);
       // x2 contains guest RIP
-      ldr(ARMEmitter::XReg::x4, &l_CompileSingleStep);
+      mov(ARMEmitter::XReg::x3, 0);
+      ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
 
       if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
+        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r4);
       } else {
-        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
+        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
       }
 
       // Result is now in x0
@@ -500,10 +474,48 @@ void Dispatcher::EmitDispatcher() {
       }
 
       FillStaticRegs();
-    });
+      FastLookupInterruptFaultAddress = GetCursorAddress<uint64_t>();
+      (void)EmitSignalGuardExit();
+
+      // Jump to the compiled block
+      br(TMP1);
+      FastLookupInterruptFaultEnd = GetCursorAddress<uint64_t>();
+    }
+  }
+
+  {
+    (void)Bind(&CompileSingleStep);
+
+    EmitSignalGuardEnter();
+    SpillStaticRegs(TMP1);
+
+    if (!TMP_ABIARGS) {
+      mov(ARMEmitter::XReg::x2, RipReg);
+    }
+
+    ldr(ARMEmitter::XReg::x0, &l_CTX);
+    mov(ARMEmitter::XReg::x1, STATE);
+    // x2 contains guest RIP
+    ldr(ARMEmitter::XReg::x4, &l_CompileSingleStep);
+
+    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+      GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
+    } else {
+      blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
+    }
+
+    // Result is now in x0
+    if (!TMP_ABIARGS) {
+      mov(TMP1, ARMEmitter::XReg::x0);
+    }
+
+    FillStaticRegs();
+    CompileSingleStepFaultAddress = GetCursorAddress<uint64_t>();
+    (void)EmitSignalGuardExit();
 
     // Jump to the compiled block
     br(TMP1);
+    CompileSingleStepFaultEnd = GetCursorAddress<uint64_t>();
   }
 
   {
@@ -692,6 +704,7 @@ void Dispatcher::EmitDispatcher() {
     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
 
     {
+      PostSyscallL1LookupAddress = GetCursorAddress<uint64_t>();
       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
@@ -708,6 +721,7 @@ void Dispatcher::EmitDispatcher() {
       sub(TMP1, TMP1, TMP3);
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
       br(TMP2);
+      PostSyscallL1LookupEnd = GetCursorAddress<uint64_t>();
     }
   }
 
@@ -733,6 +747,7 @@ void Dispatcher::EmitDispatcher() {
     (void)b(&LoopTop);
   }
 
+  DispatcherF64HelpersBegin = GetCursorAddress<uint64_t>();
   EmitF64Sin();
   EmitF64Cos();
   EmitF64Tan();
@@ -745,6 +760,7 @@ void Dispatcher::EmitDispatcher() {
   EmitF64Log2Constants(Log2C);
   EmitF64FPREM();
   EmitF64FPREM1();
+  DispatcherF64HelpersEnd = GetCursorAddress<uint64_t>();
 
   // Interpreter fallbacks
   {
@@ -2879,6 +2895,16 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
     .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
     .FastLookupInterruptFaultEnd = FastLookupInterruptFaultEnd,
     .FastLookupMissBranchAddress = FastLookupMissBranchAddress,
+    .AbsoluteLoopTopAddressEnd = AbsoluteLoopTopAddressEnd,
+    .AbsoluteLoopTopFillSRAInterruptFault = AbsoluteLoopTopFillSRAInterruptFault,
+    .ExitFunctionLinkerFaultAddress = ExitFunctionLinkerFaultAddress,
+    .ExitFunctionLinkerFaultEnd = ExitFunctionLinkerFaultEnd,
+    .CompileSingleStepFaultAddress = CompileSingleStepFaultAddress,
+    .CompileSingleStepFaultEnd = CompileSingleStepFaultEnd,
+    .PostSyscallL1LookupAddress = PostSyscallL1LookupAddress,
+    .PostSyscallL1LookupEnd = PostSyscallL1LookupEnd,
+    .DispatcherF64HelpersBegin = DispatcherF64HelpersBegin,
+    .DispatcherF64HelpersEnd = DispatcherF64HelpersEnd,
 
     // SRA information.
     .SRAGPRCount = GPRCount,

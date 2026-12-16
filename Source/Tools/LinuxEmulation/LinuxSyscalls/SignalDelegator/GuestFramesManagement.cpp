@@ -185,7 +185,8 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
     // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
     // and the host stack overflows after a few thousand signals.
-    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+    if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
+                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
     }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
@@ -270,7 +271,8 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
     // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
     // and the host stack overflows after a few thousand signals.
-    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+    if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
+                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
     }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
@@ -357,7 +359,8 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
     // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
     // and the host stack overflows after a few thousand signals.
-    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+    if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
+                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
     }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);

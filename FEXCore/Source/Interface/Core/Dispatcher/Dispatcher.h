@@ -93,6 +93,16 @@ private:
   uint64_t FastLookupInterruptFaultAddress {};
   uint64_t FastLookupInterruptFaultEnd {};
   uint64_t FastLookupMissBranchAddress {};
+  uint64_t AbsoluteLoopTopAddressEnd {};
+  uint64_t AbsoluteLoopTopFillSRAInterruptFault {};
+  uint64_t ExitFunctionLinkerFaultAddress {};
+  uint64_t ExitFunctionLinkerFaultEnd {};
+  uint64_t CompileSingleStepFaultAddress {};
+  uint64_t CompileSingleStepFaultEnd {};
+  uint64_t PostSyscallL1LookupAddress {};
+  uint64_t PostSyscallL1LookupEnd {};
+  uint64_t DispatcherF64HelpersBegin {};
+  uint64_t DispatcherF64HelpersEnd {};
 
   uint64_t PauseReturnInstruction {};
   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};

@@ -346,6 +346,15 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Reset the guest state
   memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
 
+  if (Type == RestoreType::TYPE_PAUSE &&
+      (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
+    // Pause was taken in a live-SRA dispatch exit / lookup loop where TMP1/TMP2/TMP4 may hold a
+    // pre-pause HostPtr invalidated while paused. Re-enter via AbsoluteLoopTopAddressFillSRA.
+    ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+    ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
+    ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Thread->CurrentFrame));
+  }
+
   if (Context->UContextLocation) {
     auto Frame = Thread->CurrentFrame;
 
@@ -401,8 +410,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   }
 
   const uint64_t EntryPC = ArchHelpers::Context::GetPc(ucontext);
-  const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC);
-  const bool FromDispatchEntry = (EntryPC == Config.AbsoluteLoopTopAddressFillSRA);
+  const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC) || IsAddressInLiveDispatcherLoop(EntryPC);
+  const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(EntryPC);
   if (FromFastLookupExit) {
     // Faulted or trapped in Dispatcher's fast L3 lookup exit ([l_Done, br) or l_Miss trailing b(&l_Done)).
     // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
@@ -642,21 +651,37 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
   auto Frame = Thread->CurrentFrame;
 
   if (SignalReason == SignalEvent::Pause || SignalReason == SignalEvent::Stop) {
-    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
-    const bool InJITOrFastExit = CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC);
-    if (!InJITOrFastExit && Frame->State.DeferredSignalRefCount.Load() != 0) {
-      // Thread is inside a deferred-signal C++/lookup section: defer the pause/stop to the fault check on exit
-      // so we never clobber locks or half-spilled SRA state.
+    if (Frame->State.DeferredSignalRefCount.Load() != 0) {
+      // Thread is inside a deferred-signal C++/lookup section (including FastLookupMissBranchAddress
+      // or EmitSignalGuardExit before the InterruptFaultPage write): defer the pause/stop to the fault
+      // check on exit so we never clobber locks or half-spilled SRA state.
       ThreadObject->SignalInfo.DeferredPauseEvent.store(SignalReason, std::memory_order_release);
       ThreadObject->SignalReason.store(SignalEvent::Nothing);
       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
       return true;
     }
 
+    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+    const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
+    const bool InLiveDispatch = IsAddressInFastLookupExit(OldPC) || IsAddressInLiveDispatcherLoop(OldPC);
+    const bool InF64Helper = IsAddressInDispatcherF64Helpers(OldPC);
+    const bool NeedSpillSRA = InJIT || InLiveDispatch || InF64Helper;
+
     if (SignalReason == SignalEvent::Pause) {
-      StoreThreadState(Thread, Signal, ucontext);
+      if (InLiveDispatch) {
+        // Spill live SRA into Frame->State before StoreThreadState captures GuestState, preserving
+        // Frame->State.rip (Dispatcher already holds the target guest RIP).
+        SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
+#ifdef ARCHITECTURE_arm64
+        Frame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
+#endif
+      }
+      auto* ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+      if (InLiveDispatch) {
+        ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
+      }
       ArchHelpers::Context::SetPc(ucontext,
-                                  InJITOrFastExit ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
+                                  NeedSpillSRA ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
       ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
       ++Thread->CurrentFrame->SignalHandlerRefCounter;
       ThreadObject->SignalReason.store(SignalEvent::Nothing);
@@ -666,7 +691,8 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
     // SignalEvent::Stop: abandon execution safely to the dispatcher stop handler.
     ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
-    ArchHelpers::Context::SetPc(ucontext, InJITOrFastExit ? Config.ThreadStopHandlerAddressSpillSRA : Config.ThreadStopHandlerAddress);
+    ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+    ArchHelpers::Context::SetPc(ucontext, NeedSpillSRA ? Config.ThreadStopHandlerAddressSpillSRA : Config.ThreadStopHandlerAddress);
     if (ThreadObject->ThreadSleeping) {
       FEX::HLE::_SyscallHandler->TM.IncrementIdleRefCount();
     }
@@ -807,9 +833,6 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       const auto PendingPause =
         ThreadObject->SignalInfo.DeferredPauseEvent.exchange(SignalEvent::Nothing, std::memory_order_acq_rel);
       if (PendingPause != SignalEvent::Nothing) {
-        if (!ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
-          mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
-        }
         ThreadObject->SignalReason.store(PendingPause);
         HandleSignalPause(Thread, SIGNAL_FOR_PAUSE, Info, UContext);
         return;

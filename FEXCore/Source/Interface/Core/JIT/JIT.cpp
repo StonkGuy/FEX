@@ -542,10 +542,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
   uintptr_t HostCode {};
   auto GuestRip = Record->GuestRIP;
+  // Publish target GuestRIP into Frame->State.rip so any deferred signal or pause at
+  // ExitFunctionLinker's guard exit resumes at the target block rather than the caller RIP.
+  Frame->State.rip = GuestRip;
 
   if (TFSet) {
     // If TF is set, the cache must be skipped as different code needs to be generated.
-    Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
   }
 
