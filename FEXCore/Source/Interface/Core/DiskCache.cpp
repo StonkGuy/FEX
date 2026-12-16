@@ -836,7 +836,7 @@ namespace DiskCache {
             }
             if (DiffCount) {
               uint64_t DiffStart = DiffOffset >= 8 ? DiffOffset - 8 : 0;
-              uint64_t DiffContextBytes = std::min<uint64_t>(16, Entry.GuestSize - DiffStart);
+              uint64_t DiffContextBytes = std::min<uint64_t>(16, SnapGuestSize - DiffStart);
               auto LiveDump = fmt::join(std::span<const uint8_t> {LiveGuest + DiffStart, DiffContextBytes}, " ");
               auto CacheDump = fmt::join(std::span<const uint8_t> {CachedGuest + DiffStart, DiffContextBytes}, " ");
               auto KeyPrefix = (Region && Region->FileStartVA) ? "file" : "anon";
@@ -1359,8 +1359,10 @@ namespace DiskCache {
       IndexLock.StealAndDropActiveLocks();
       WritingDiskCache = false;
       if (Writer) {
-        Writer->ResetAfterFork();
-        Writer.reset();
+        // Intentionally leak the dead parent writer thread object in the forked child:
+        // ~WorkQueueThread() destroys std::condition_variable (glibc pthread_cond_destroy hangs
+        // forever when parent worker was parked in CV.wait()) and Queue (potentially torn across fork).
+        (void)Writer.release();
       }
       if (RWCacheDB) {
         // Never retain writable cache/index FDs in child; mapped RW regions/memory LRU remain readable.

@@ -9,13 +9,6 @@ WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char
 }
 
 WorkQueueThread::~WorkQueueThread() {
-#ifndef _WIN32
-  if (ForkedChild) {
-    // After fork() the worker thread no longer exists in the child and Mutex may have been left locked.
-    Thread.release();
-    return;
-  }
-#endif
   {
     std::unique_lock lk {Mutex};
     Stop = true;
@@ -27,12 +20,6 @@ WorkQueueThread::~WorkQueueThread() {
   }
 }
 
-#ifndef _WIN32
-void WorkQueueThread::ResetAfterFork() {
-  ForkedChild = true;
-  Thread.release();
-}
-#endif
 
 void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
   {

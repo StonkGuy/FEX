@@ -23,10 +23,6 @@ public:
 
   void QueueWork(fextl::unique_ptr<WorkItem> Work);
 
-#ifndef _WIN32
-  void ResetAfterFork();
-#endif
-
 private:
   // static function for the ::Thread to refer to
   static void* ThreadEntry(void* Self) {
@@ -39,9 +35,6 @@ private:
   std::condition_variable CV;
   fextl::deque<fextl::unique_ptr<WorkItem>> Queue;
   bool Stop = false;
-#ifndef _WIN32
-  bool ForkedChild = false;
-#endif
 
   fextl::unique_ptr<FEXCore::Threads::Thread> Thread;
 };
