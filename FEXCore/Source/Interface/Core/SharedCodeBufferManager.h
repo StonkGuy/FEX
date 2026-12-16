@@ -12,6 +12,7 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -40,32 +41,78 @@ struct CodeBuffer {
     uint8_t* BufferAllocationOffset;
   };
 
+  // Partition buffers larger than ZONE_SIZE into 128 MiB zones so a single block allocation
+  // never spans a zone boundary, keeping intra-block branches within ARM64's +/-128 MiB range.
+  // Inter-block links across zones already fall back to jump thunks in ExitFunctionLink.
+  static constexpr size_t ZONE_SIZE = 1024 * 1024 * 128;
+
+  size_t NumZones() const {
+    return AllocatedSize > ZONE_SIZE ? (AllocatedSize + ZONE_SIZE - 1) / ZONE_SIZE : 1;
+  }
+
+  size_t ZoneBytes() const {
+    return NumZones() == 1 ? AllocatedSize : ZONE_SIZE;
+  }
+
+  uint8_t* ZoneBegin(size_t Zone) const {
+    return Ptr + Zone * ZoneBytes();
+  }
+
+  uint8_t* ZoneCodeEnd(size_t Zone) const {
+    uint8_t* RawEnd = ZoneBegin(Zone) + ZoneBytes();
+    return std::min(RawEnd, CodeBufferEnd);
+  }
+
   CodeBufferAllocation AtomicAllocateBuffer(size_t Size) {
-    Size = FEXCore::AlignUp(Size, 16);
-    LOGMAN_THROW_A_FMT(reinterpret_cast<uintptr_t>(CodeBufferOffset.load()) % 16 == 0, "Buffer needs to always be 16B aligned!");
-
-    auto ExpectedOffset = CodeBufferOffset.load(std::memory_order_relaxed);
-    auto DesiredOffset = ExpectedOffset + Size;
-
-    if (DesiredOffset > CodeBufferEnd) {
-      // Couldn't fit.
+    if (Size > ZONE_SIZE) {
       return {};
     }
+    Size = FEXCore::AlignUp(Size, 16);
+    LOGMAN_THROW_A_FMT(reinterpret_cast<uintptr_t>(CodeBufferOffset.load(std::memory_order_relaxed)) % 16 == 0,
+                       "Buffer needs to always be 16B aligned!");
 
-    while (!CodeBufferOffset.compare_exchange_strong(ExpectedOffset, DesiredOffset)) {
-      DesiredOffset = ExpectedOffset + Size;
+    auto ExpectedOffset = CodeBufferOffset.load(std::memory_order_relaxed);
+    const size_t ZBytes = ZoneBytes();
+    const size_t TotalZones = NumZones();
 
-      if (DesiredOffset > CodeBufferEnd) {
-        // Couldn't fit.
+    for (;;) {
+      if (ExpectedOffset >= CodeBufferEnd) {
         return {};
       }
-    }
 
-    // Managed to fit.
-    return {
-      .BufferBase = Ptr,
-      .BufferAllocationOffset = ExpectedOffset,
-    };
+      const size_t Used = static_cast<size_t>(ExpectedOffset - Ptr);
+      const size_t Zone = Used / ZBytes;
+      if (Zone >= TotalZones) {
+        return {};
+      }
+
+      uint8_t* Start = ExpectedOffset;
+      uint8_t* ZEnd = ZoneCodeEnd(Zone);
+
+      // Never allow a single block allocation to span a zone boundary.
+      if (static_cast<size_t>(ZEnd - Start) < Size) {
+        if (Zone + 1 >= TotalZones) {
+          // Couldn't fit in the final zone.
+          return {};
+        }
+        uint8_t* NextStart = ZoneBegin(Zone + 1);
+        uint8_t* NextEnd = ZoneCodeEnd(Zone + 1);
+        if (static_cast<size_t>(NextEnd - NextStart) < Size) {
+          // Allocation exceeds usable size of the next zone (e.g. final zone minus guard page).
+          return {};
+        }
+        Start = NextStart;
+      }
+
+      uint8_t* DesiredOffset = Start + Size;
+      if (CodeBufferOffset.compare_exchange_strong(ExpectedOffset, DesiredOffset)) {
+        // Managed to fit.
+        return {
+          .BufferBase = Ptr,
+          .BufferAllocationOffset = Start,
+        };
+      }
+    }
   }
 
   // Returns the total number of bytes available for storing code

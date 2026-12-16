@@ -178,3 +178,47 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated
   CHECK(CTX->RestoreRIPFromHostPC(Thread2, 0x1234ULL) == GuestRIP);
   CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
 }
+
+TEST_CASE("CodeBuffer - 512 MiB 4x128 MiB zoned allocation never spans zone boundaries") {
+  constexpr size_t ZoneSize = FEXCore::CPU::CodeBuffer::ZONE_SIZE;
+  FEXCore::CPU::CodeBuffer Buffer(ZoneSize * 4, false);
+
+  REQUIRE(Buffer.NumZones() == 4);
+  REQUIRE(Buffer.ZoneBytes() == ZoneSize);
+  REQUIRE(Buffer.TotalAllocationSize() == ZoneSize * 4);
+  REQUIRE(Buffer.UsableSize() == ZoneSize * 4 - FEXCore::Utils::FEX_PAGE_SIZE);
+
+  // Fill Zone 0 almost to its boundary, then ensure an allocation that would straddle moves to Zone 1.
+  auto A0 = Buffer.AtomicAllocateBuffer(ZoneSize - 64);
+  REQUIRE(A0.BufferAllocationOffset == Buffer.ZoneBegin(0));
+
+  auto A1 = Buffer.AtomicAllocateBuffer(128);
+  REQUIRE(A1.BufferAllocationOffset == Buffer.ZoneBegin(1));
+  CHECK(A1.BufferAllocationOffset + 128 <= Buffer.ZoneCodeEnd(1));
+
+  // Exact fill of remaining Zone 1 places the following allocation at Zone 2.
+  auto A1Rest = Buffer.AtomicAllocateBuffer(ZoneSize - 128);
+  REQUIRE(A1Rest.BufferAllocationOffset == Buffer.ZoneBegin(1) + 128);
+
+  auto A2 = Buffer.AtomicAllocateBuffer(64);
+  REQUIRE(A2.BufferAllocationOffset == Buffer.ZoneBegin(2));
+
+  // Skip Zone 2 -> Zone 3 and verify the guard page cap at the end of Zone 3.
+  auto A2Rest = Buffer.AtomicAllocateBuffer(ZoneSize - 128);
+  REQUIRE(A2Rest.BufferAllocationOffset == Buffer.ZoneBegin(2) + 64);
+
+  CHECK(Buffer.AtomicAllocateBuffer(ZoneSize).BufferAllocationOffset == nullptr);
+  auto A3 = Buffer.AtomicAllocateBuffer(ZoneSize - FEXCore::Utils::FEX_PAGE_SIZE);
+  REQUIRE(A3.BufferAllocationOffset == Buffer.ZoneBegin(3));
+  CHECK(Buffer.AtomicAllocateBuffer(16).BufferAllocationOffset == nullptr);
+  CHECK(Buffer.AtomicAllocateBuffer(ZoneSize + 16).BufferAllocationOffset == nullptr);
+
+  Buffer.Reset();
+  auto AfterReset = Buffer.AtomicAllocateBuffer(32);
+  CHECK(AfterReset.BufferAllocationOffset == Buffer.ZoneBegin(0));
+
+  FEXCore::CPU::CodeBuffer SmallBuffer(1024 * 1024 * 16, false);
+  CHECK(SmallBuffer.NumZones() == 1);
+  CHECK(SmallBuffer.ZoneBytes() == 1024 * 1024 * 16);
+  CHECK(SmallBuffer.AtomicAllocateBuffer(1024).BufferAllocationOffset == SmallBuffer.ZoneBegin(0));
+}

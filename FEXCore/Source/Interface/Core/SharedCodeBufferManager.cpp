@@ -12,11 +12,12 @@
 #endif
 
 namespace FEXCore::CPU {
-// We don't want to move above 128MB atm because that means we will have to encode longer jumps
-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+// Partition 512 MiB into 4 x 128 MiB zones (CodeBuffer::ZONE_SIZE). Intra-block branches never span
+// a zone boundary (staying within +/-128 MiB), while inter-block links fall back to jump thunks.
+static constexpr size_t MAX_CODE_SIZE = CodeBuffer::ZONE_SIZE * 4;
 #ifndef _WIN32
 // Linux maps anonymous memory demand-paged, so starting at MAX_CODE_SIZE avoids
-// 16->32->64->128 MiB recompile storms without extra RSS. Windows VirtualAlloc commits eagerly.
+// 16->32->64->128->256->512 MiB recompile storms without extra RSS. Windows VirtualAlloc commits eagerly.
 static constexpr size_t INITIAL_CODE_SIZE = MAX_CODE_SIZE;
 #else
 static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
