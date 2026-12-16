@@ -515,7 +515,9 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, r
   }
   {
     auto lk = Shared->AcquireReadLock();
-    CHECK(Shared->FastL3Mask == InitialMask);
+    auto* Table = Shared->FastL3ActiveTable.load(std::memory_order_acquire);
+    REQUIRE(Table != nullptr);
+    CHECK(Table->Mask == InitialMask);
     CHECK(Shared->FindHostCodeFast(K255a, lk) == 0);
     CHECK(Shared->FindHostCodeFast(K0, lk) == H0);
     CHECK(Shared->FindHostCodeFast(K255b, lk) == H255b);
@@ -549,11 +551,15 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, r
       const std::array<uint64_t, 1> P {G & ~0xFFFULL};
       Shared->AddBlockMapping(G, P, reinterpret_cast<void*>(0x40000000ULL + i * 0x10ULL), lk);
     }
-    CHECK(Shared->FastL3Mask == 255);
+    auto* Table256 = Shared->FastL3ActiveTable.load(std::memory_order_acquire);
+    REQUIRE(Table256 != nullptr);
+    CHECK(Table256->Mask == 255);
     const uint64_t G129 = 0x8000000ULL + 128 * 0x10ULL;
     const std::array<uint64_t, 1> P129 {G129 & ~0xFFFULL};
     Shared->AddBlockMapping(G129, P129, reinterpret_cast<void*>(0x40000000ULL + 128 * 0x10ULL), lk);
-    CHECK(Shared->FastL3Mask == 511);
+    auto* Table512 = Shared->FastL3ActiveTable.load(std::memory_order_acquire);
+    REQUIRE(Table512 != nullptr);
+    CHECK(Table512->Mask == 511);
     Shared->ClearCache(lk);
   }
 

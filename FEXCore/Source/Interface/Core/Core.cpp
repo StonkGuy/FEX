@@ -1081,9 +1081,10 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
     if (Seq1 & 1ULL) {
       ColdFlags = COLD_DO_LOOKUP;
     } else {
-      auto* Slots = Shared->FastL3Data.load(std::memory_order_relaxed);
-      const size_t Mask = Shared->FastL3Mask.load(std::memory_order_relaxed);
-      if (Slots) {
+      auto* Table = Shared->FastL3ActiveTable.load(std::memory_order_acquire);
+      if (Table) {
+        const size_t Mask = Table->Mask;
+        auto* Slots = Table->Slots();
         size_t Idx = FEXCore::GuestToHostMap::FastL3Hash(GuestRIP) & Mask;
         size_t Rem = Mask + 1;
         do {
@@ -1412,7 +1413,7 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
   auto it = CodeBufferList.begin();
   while (it != CodeBufferList.end()) {
     if (auto Strong = it->lock()) {
-      Found |= Strong->LookupCache->InvalidateRange(Start, Length);
+      Found |= Strong->LookupCache->InvalidateRange(Start, Length, /*ReclaimRetiredFastL3=*/true);
       it++;
     } else {
       it = CodeBufferList.erase(it);
