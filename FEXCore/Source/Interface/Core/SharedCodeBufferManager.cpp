@@ -12,12 +12,19 @@
 #endif
 
 namespace FEXCore::CPU {
-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // Darwin port: 512 MiB instead of 128 MiB. A full buffer drops every translation (ClearCodeCache): THE FINALS filled
 // 128 MiB every one to two minutes of play, and each clear retranslated its working set on the game thread. Block links
 // out of branch range go through their jump thunk (Arm64JITCore::ExitFunctionLink), and patch stubs stay in range
 // through the zones of CodeBuffer.
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 512;
+#ifdef __APPLE__
+// Darwin port: MAP_JIT is demand-paged (zero physical RAM for untouched pages). Starting at MAX_CODE_SIZE avoids
+// geometric 16 -> 32 -> 64 -> 128 -> 256 MiB growth, which recompiled large games 4 times and left sleeping/idle
+// threads pinning all superseded CodeBuffers and their GuestToHostMaps indefinitely.
+static constexpr size_t INITIAL_CODE_SIZE = MAX_CODE_SIZE;
+#else
+static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+#endif
 
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {

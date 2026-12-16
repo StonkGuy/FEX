@@ -994,6 +994,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
 
+  // Migrate off any superseded CodeBuffer before checking L3 so threads that only execute
+  // already-translated blocks don't pin old CodeBuffers and their GuestToHostMaps indefinitely.
+  if (auto Prev = Thread->CPUBackend->CheckCodeBufferUpdate()) {
+    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    auto CacheLock = Thread->LookupCache->AcquireWriteLock();
+    Thread->LookupCache->ChangeGuestToHostMapping(*Prev, *Thread->CPUBackend->GetCurrentCodeBuffer()->LookupCache, CacheLock);
+  }
+
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
