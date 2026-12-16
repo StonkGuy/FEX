@@ -316,6 +316,23 @@ public:
     after_callback(Start, Length);
   }
 
+  // Caller must hold ThreadCreationMutex and CTX->GetCodeInvalidationMutex() (unique) across the operation.
+  void InvalidateGuestCodeRangeLocked(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length) {
+    InvalidationStats Stats(CallingThread);
+    const bool HadCode = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    if (HadCode) {
+      for (auto& Thread : Threads) {
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
+      }
+    } else {
+      CTX->InvalidateExecutableRangeCaches();
+    }
+  }
+
+  FEXCore::ForkableUniqueMutex& GetThreadCreationMutex() {
+    return ThreadCreationMutex;
+  }
+
   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {
     return &Threads;
   }

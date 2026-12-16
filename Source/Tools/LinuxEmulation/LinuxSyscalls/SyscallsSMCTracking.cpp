@@ -182,11 +182,12 @@ void SyscallHandler::PrepareGuestBufferForKernelWrite(FEXCore::Core::InternalThr
     --Entry;
   }
 
+  const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
   for (; Entry != VMATracking.VMAs.end() && Entry->first < End; ++Entry) {
     const auto& Mapping = Entry->second;
     // The kernel's answer is the real one for memory the guest cannot write; private non-executable memory never
-    // holds translated code.
-    if (!Mapping.Prot.Writable || !(Mapping.Prot.Executable || Mapping.Flags.Shared)) [[likely]] {
+    // holds translated code. With READ_IMPLIES_EXEC active, readable pages may have been executed as code.
+    if (!Mapping.Prot.Writable || !(Mapping.Prot.IsExecutable(ReadImpliesExec) || Mapping.Flags.Shared)) [[likely]] {
       continue;
     }
     const uint64_t From = std::max(Start, Entry->first);
@@ -423,9 +424,9 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
   std::optional<LateApplyExtendedVolatileMetadata> LateMetadata = std::nullopt;
 
   std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
-  bool PendingResourceDeletion;
-  bool OverwroteExecutable;
-  bool TargetExecutable;
+  bool PendingResourceDeletion = false;
+  bool NeedInvalidation = false;
+  bool OverwroteForceTSO = false;
 
   {
     // NOTE: Frontend calls this with a nullptr Thread during initialization, but
@@ -449,21 +450,27 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
 
     auto TrackResult = TrackMmap(Thread, Result, length, prot, flags, fd, offset, CachedSection);
     LateMetadata = std::move(TrackResult.VolatileMetadata);
-    OverwroteExecutable = TrackResult.OverwroteExecutable;
-    TargetExecutable = TrackResult.TargetExecutable;
-    PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    OverwroteForceTSO = TrackResult.OverwroteForceTSO;
+    NeedInvalidation = Size != 0 && (TrackResult.OverwroteExecutable || TrackResult.TargetExecutable);
+    if (!NeedInvalidation && VMATracking.HasPendingResourceDeletions()) {
+      VMATracking.FlushPendingResourceDeletions();
+    } else {
+      PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    }
   }
 
-  if (Size != 0 && (OverwroteExecutable || TargetExecutable)) {
+  if (NeedInvalidation) {
     InvalidateCodeRangeIfNecessary(Thread, Result, Size, PendingResourceDeletion);
-  } else if (PendingResourceDeletion) {
-    FlushPendingVMAResources(Thread);
   }
 
-  if (LateMetadata) {
+  if (OverwroteForceTSO || LateMetadata) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
-    HasForceTSO.store(true, std::memory_order_release);
-    CTX->AddForceTSOInformation(LateMetadata->VolatileValidRanges, std::move(LateMetadata->VolatileInstructions));
+    if (OverwroteForceTSO && Size != 0) {
+      CTX->RemoveForceTSOInformation(Result, Size);
+    }
+    if (LateMetadata) {
+      CTX->AddForceTSOInformation(LateMetadata->VolatileValidRanges, std::move(LateMetadata->VolatileInstructions));
+    }
   }
 
   if (EnableCodeCaching && CachedSection) {
@@ -480,8 +487,9 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
 
   uint64_t Result;
   uint64_t Size = FEXCore::AlignUp(length, FEXCore::Utils::FEX_PAGE_SIZE);
-  bool PendingResourceDeletion;
-  bool WasExecutable;
+  bool PendingResourceDeletion = false;
+  bool WasExecutable = false;
+  bool TouchedForceTSO = false;
 
   {
     // Frontend calls this with nullptr Thread during initialization.
@@ -513,16 +521,20 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
         Get32BitAllocator()->TrackUnmapped(addr, length);
       }
     }
-    WasExecutable = TrackMunmap(Thread, addr, length);
-    PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    const auto TouchResult = TrackMunmap(Thread, addr, length);
+    WasExecutable = TouchResult.Executable;
+    TouchedForceTSO = TouchResult.ForceTSO;
+    if (!WasExecutable && VMATracking.HasPendingResourceDeletions()) {
+      VMATracking.FlushPendingResourceDeletions();
+    } else {
+      PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    }
   }
   if (WasExecutable) {
     InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), Size, PendingResourceDeletion);
-  } else if (PendingResourceDeletion) {
-    FlushPendingVMAResources(Thread);
   }
 
-  if (length && HasForceTSO.load(std::memory_order_acquire)) {
+  if (length && TouchedForceTSO) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
     CTX->RemoveForceTSOInformation(reinterpret_cast<uint64_t>(addr), length);
   }
@@ -533,6 +545,9 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
 uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, void* old_address, size_t old_size,
                                      size_t new_size, int flags, void* new_address) {
   uint64_t Result {};
+  bool TouchedExecutable = false;
+  bool TouchedForceTSO = false;
+  bool PendingResourceDeletion = false;
 
   {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
@@ -547,10 +562,24 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
         return Result;
       }
     }
-    TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result);
+    TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result, TouchedExecutable, TouchedForceTSO);
+    if (!TouchedExecutable && VMATracking.HasPendingResourceDeletions()) {
+      VMATracking.FlushPendingResourceDeletions();
+    } else {
+      PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    }
   }
 
-  InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, old_size, new_size);
+  if (TouchedExecutable) {
+    InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, old_size, new_size);
+  }
+  if (PendingResourceDeletion) {
+    FlushPendingVMAResources(Thread);
+  }
+  if (TouchedForceTSO && old_size != 0) {
+    auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
+    CTX->RemoveForceTSOInformation(reinterpret_cast<uint64_t>(old_address), old_size);
+  }
   return Result;
 }
 
@@ -610,38 +639,67 @@ int SyscallHandler::OpenCodeMapFile() {
 
 uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot) {
   uint64_t Result {};
-  bool WasExecutable {};
-  bool TargetExecutable {};
   const auto ProtMapping = VMATracking::VMAProt::fromProt(prot);
+  const auto Base = reinterpret_cast<uint64_t>(addr) & FEXCore::Utils::FEX_PAGE_MASK;
+  const auto Top = len != 0 ? FEXCore::AlignUp(reinterpret_cast<uint64_t>(addr) + len, FEXCore::Utils::FEX_PAGE_SIZE) : Base;
 
   {
-    // Serialize PROT_EXEC transitions against concurrent JIT block decoding (which holds CodeInvalidationMutex
-    // shared across instruction fetch) so the decoder never observes a page become readable mid-instruction.
-    // Acquire {CodeInvalidationMutex, VMATracking.Mutex} with non-blocking try_lock + backoff on the second lock
-    // to prevent ABBA deadlocks against HandleSegfault / PrepareGuestBufferForKernelWrite (VMATracking.Mutex ->
-    // CodeInvalidationMutex), and re-check READ_IMPLIES_EXEC inside VMATracking.Mutex against personality() races.
+    // Serialize PROT_EXEC / invalidation transitions with ::mprotect in a single {ThreadCreationMutex,
+    // CodeInvalidationMutex, VMATracking.Mutex} critical section so concurrent JIT compilation can never observe
+    // half-updated page protections. Acquire {ThreadCreationMutex, CodeInvalidationMutex} before try_lock(VMATracking.Mutex)
+    // with backoff to prevent ABBA deadlocks against HandleSegfault / PrepareGuestBufferForKernelWrite.
     std::optional<FEXCore::DeferredSignalRefCountGuard> DeferGuard;
+    std::unique_lock<FEXCore::ForkableUniqueMutex> ThreadLock {TM.GetThreadCreationMutex(), std::defer_lock};
     std::unique_lock<FEXCore::Utils::WritePriorityMutex::Mutex> CodeInvalidationLock {CTX->GetCodeInvalidationMutex(), std::defer_lock};
     std::unique_lock<FEXCore::ForkableSharedMutex> VMALock {VMATracking.Mutex, std::defer_lock};
+    bool HoldsInvalidationLocks = false;
 
     for (uint32_t Attempt = 0;; ++Attempt) {
       DeferGuard.emplace(Thread);
-      const bool NeedCodeInvalidation =
-        len != 0 && ProtMapping.IsExecutable(AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
-      if (!NeedCodeInvalidation) {
+      const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
+      const bool FastTargetExec = len != 0 && ProtMapping.IsExecutable(ReadImpliesExec);
+      if (!FastTargetExec) {
         VMALock.lock();
-        const bool Recomputed =
-          len != 0 && ProtMapping.IsExecutable(AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
-        if (!Recomputed || CodeInvalidationLock.try_lock()) {
+        const bool ReReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
+        bool TouchesExecOrShared = len != 0 && ProtMapping.IsExecutable(ReReadImpliesExec);
+        if (!TouchesExecOrShared && len != 0) {
+          auto Entry = VMATracking.VMAs.upper_bound(Base);
+          if (Entry != VMATracking.VMAs.begin() && std::prev(Entry)->first + std::prev(Entry)->second.Length > Base) {
+            --Entry;
+          }
+          for (; Entry != VMATracking.VMAs.end() && Entry->first < Top; ++Entry) {
+            if (Entry->second.Prot.IsExecutable(ReReadImpliesExec) || Entry->second.Flags.Shared) {
+              TouchesExecOrShared = true;
+              break;
+            }
+          }
+        }
+        if (!TouchesExecOrShared) {
           break;
         }
         VMALock.unlock();
       } else {
+        ThreadLock.lock();
         CodeInvalidationLock.lock();
         if (VMALock.try_lock()) {
+          HoldsInvalidationLocks = true;
           break;
         }
         CodeInvalidationLock.unlock();
+        ThreadLock.unlock();
+      }
+
+      // Retry with full lock order when a non-exec mprotect actually overlaps executable or shared VMAs,
+      // or if VMATracking.Mutex contended.
+      if (!HoldsInvalidationLocks) {
+        ThreadLock.lock();
+        CodeInvalidationLock.lock();
+        if (VMALock.try_lock()) {
+          HoldsInvalidationLocks = true;
+          break;
+        }
+        CodeInvalidationLock.unlock();
+        ThreadLock.unlock();
       }
 
       DeferGuard.reset();
@@ -652,23 +710,47 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
       }
     }
 
-    // Code pages the guest unlocks for patching (executable and not writable, made writable and executable: the
-    // VirtualProtect(PAGE_EXECUTE_READWRITE) a hook installer issues before it writes a jump) become SMC-hot. A
-    // write-protected code page only works for writes the guest makes itself, which fault into FEX; a write that
-    // arrives from another process (Wine's NtWriteVirtualMemory is wineserver's process_vm_writev, and so are
-    // debuggers and injectors) takes no fault and fails with EFAULT on the host's read-only page, although the guest
-    // made the page writable. Hot pages keep the protection the guest asked for and the JIT verifies their code
-    // instead; the invalidation below drops the code translated before, which had no such check.
+    const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
+    const bool TargetExecutable = ProtMapping.IsExecutable(ReadImpliesExec);
+
     fextl::vector<uint64_t> UnlockedCode;
-    constexpr uint64_t MaxUnlockedCodePages = 64;
-    const auto Base = reinterpret_cast<uint64_t>(addr) & FEXCore::Utils::FEX_PAGE_MASK;
-    const auto Top = FEXCore::AlignUp(reinterpret_cast<uint64_t>(addr) + len, FEXCore::Utils::FEX_PAGE_SIZE);
-    if (SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && SMCHotPageFaults() && (prot & PROT_WRITE) && (prot & PROT_EXEC) &&
-        Top > Base && (Top - Base) / FEXCore::Utils::FEX_PAGE_SIZE <= MaxUnlockedCodePages) {
-      for (auto Page = Base; Page < Top; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
-        auto Entry = VMATracking.FindVMAEntry(Page);
-        if (Entry != VMATracking.VMAs.end() && Entry->second.Prot.Executable && !Entry->second.Prot.Writable) {
-          UnlockedCode.push_back(Page);
+    fextl::vector<std::pair<uint64_t, uint64_t>> MirrorRanges;
+    if (HoldsInvalidationLocks && len != 0) {
+      constexpr uint64_t MaxUnlockedCodePages = 64;
+      if (SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && SMCHotPageFaults() && (prot & PROT_WRITE) && (prot & PROT_EXEC) &&
+          Top > Base && (Top - Base) / FEXCore::Utils::FEX_PAGE_SIZE <= MaxUnlockedCodePages) {
+        for (auto Page = Base; Page < Top; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+          auto Entry = VMATracking.FindVMAEntry(Page);
+          if (Entry != VMATracking.VMAs.end() && Entry->second.Prot.Executable && !Entry->second.Prot.Writable) {
+            UnlockedCode.push_back(Page);
+          }
+        }
+      }
+
+      auto Entry = VMATracking.VMAs.upper_bound(Base);
+      if (Entry != VMATracking.VMAs.begin() && std::prev(Entry)->first + std::prev(Entry)->second.Length > Base) {
+        --Entry;
+      }
+      for (; Entry != VMATracking.VMAs.end() && Entry->first < Top; ++Entry) {
+        const auto& Mapping = Entry->second;
+        if (!Mapping.Flags.Shared || !Mapping.Resource) {
+          continue;
+        }
+        const uint64_t OverlapBase = std::max(Entry->first, Base);
+        const uint64_t OverlapTop = std::min(Entry->first + Mapping.Length, Top);
+        const uint64_t OffsetBase = OverlapBase - Entry->first + Mapping.Offset;
+        const uint64_t OffsetTop = OffsetBase + (OverlapTop - OverlapBase);
+        for (auto* Mirror = Mapping.Resource->FirstVMA; Mirror; Mirror = Mirror->ResourceNextVMA) {
+          if (Mirror == &Mapping || !Mirror->Prot.IsExecutable(ReadImpliesExec)) {
+            continue;
+          }
+          const uint64_t MirrorOffsetBase = Mirror->Offset;
+          const uint64_t MirrorOffsetTop = Mirror->Offset + Mirror->Length;
+          if (MirrorOffsetBase < OffsetTop && MirrorOffsetTop > OffsetBase) {
+            const uint64_t MirroredOffset = std::max(MirrorOffsetBase, OffsetBase);
+            const uint64_t MirroredLen = std::min(OffsetTop, MirrorOffsetTop) - MirroredOffset;
+            MirrorRanges.emplace_back(MirroredOffset - MirrorOffsetBase + Mirror->Base, MirroredLen);
+          }
         }
       }
     }
@@ -678,16 +760,20 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
       return -errno;
     }
 
-    TargetExecutable = VMATracking::VMAProt::fromProt(prot).IsExecutable(AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
-    WasExecutable = TrackMprotect(Thread, addr, len, prot);
+    const bool WasExecutable = TrackMprotect(Thread, addr, len, prot);
 
     for (auto Page : UnlockedCode) {
       SMCHotPages.MarkHot(Page);
     }
-  }
 
-  if (len != 0 && (WasExecutable || TargetExecutable)) {
-    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+    if (HoldsInvalidationLocks && len != 0 && SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+      if (WasExecutable || TargetExecutable) {
+        TM.InvalidateGuestCodeRangeLocked(Thread, reinterpret_cast<uint64_t>(addr), len);
+      }
+      for (const auto& [MirrorStart, MirrorLen] : MirrorRanges) {
+        TM.InvalidateGuestCodeRangeLocked(Thread, MirrorStart, MirrorLen);
+      }
+    }
   }
 
   // Prepare for delayed code cache load after ld/Wine is done applying relocations.
@@ -726,7 +812,8 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
 uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, int shmid, const void* shmaddr, int shmflg) {
   uint64_t Result;
   uint64_t Length;
-  bool PendingResourceDeletion;
+  bool TouchedExecutable = false;
+  bool PendingResourceDeletion = false;
 
   {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
@@ -750,18 +837,24 @@ uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadS
     LOGMAN_THROW_A_FMT(res != -1, "shmctl IPC_STAT failed");
 
     Length = stat.shm_segsz;
-    TrackShmat(Thread, shmid, Result, shmflg, Length);
-    PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    TouchedExecutable = TrackShmat(Thread, shmid, Result, shmflg, Length);
+    if (!TouchedExecutable && VMATracking.HasPendingResourceDeletions()) {
+      VMATracking.FlushPendingResourceDeletions();
+    } else {
+      PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    }
   }
 
-  InvalidateCodeRangeIfNecessary(Thread, Result, Length, PendingResourceDeletion);
+  if (TouchedExecutable) {
+    InvalidateCodeRangeIfNecessary(Thread, Result, Length, PendingResourceDeletion);
+  }
   return Result;
 }
 
 uint64_t SyscallHandler::GuestShmdt(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, const void* shmaddr) {
   uint64_t Result;
-  uint64_t Length;
-  bool PendingResourceDeletion;
+  VMATracking::SHMDeleteResult DeleteRes {};
+  bool PendingResourceDeletion = false;
   {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
     if (Is64Bit) {
@@ -776,11 +869,17 @@ uint64_t SyscallHandler::GuestShmdt(bool Is64Bit, FEXCore::Core::InternalThreadS
       }
     }
 
-    Length = TrackShmdt(Thread, reinterpret_cast<uintptr_t>(shmaddr));
-    PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    DeleteRes = TrackShmdt(Thread, reinterpret_cast<uintptr_t>(shmaddr));
+    if (!DeleteRes.Executable && VMATracking.HasPendingResourceDeletions()) {
+      VMATracking.FlushPendingResourceDeletions();
+    } else {
+      PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+    }
   }
 
-  InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uintptr_t>(shmaddr), Length, PendingResourceDeletion);
+  if (DeleteRes.Executable) {
+    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uintptr_t>(shmaddr), DeleteRes.Length, PendingResourceDeletion);
+  }
   return Result;
 }
 
@@ -952,9 +1051,12 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
     Resource->Iterator = Iter;
   }
 
+  auto Flags = VMATracking::VMAFlags::fromFlags(flags);
+  Flags.HasForceTSO = VolatileMetadata.has_value();
   const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
-  const bool OverwroteExecutable =
-    VMATracking.TrackVMARange(CTX, Resource, addr, offset, Size, VMATracking::VMAFlags::fromFlags(flags), ProtMapping, ReadImpliesExec);
+  const auto Touch = VMATracking.TrackVMARange(CTX, Resource, addr, offset, Size, Flags, ProtMapping, ReadImpliesExec);
+  const bool OverwroteExecutable = Touch.Executable;
+  const bool OverwroteForceTSO = Touch.ForceTSO;
   const bool TargetExecutable = ProtMapping.IsExecutable(ReadImpliesExec);
 
   // Load code cache if present.
@@ -983,7 +1085,7 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
     }
   }
 
-  return {std::move(VolatileMetadata), OverwroteExecutable, TargetExecutable};
+  return {std::move(VolatileMetadata), OverwroteExecutable, TargetExecutable, OverwroteForceTSO};
 }
 
 void SyscallHandler::AddVirtualPage(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot) {
@@ -992,7 +1094,7 @@ void SyscallHandler::AddVirtualPage(FEXCore::Core::InternalThreadState* Thread, 
                             VMATracking::VMAProt::fromProt(prot), AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
 }
 
-bool SyscallHandler::TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length) {
+VMATracking::VMATouchResult SyscallHandler::TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length) {
   uint64_t Size = FEXCore::AlignUp(length, FEXCore::Utils::FEX_PAGE_SIZE);
   return VMATracking.DeleteVMARange(CTX, reinterpret_cast<uintptr_t>(addr), Size, AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
 }
@@ -1005,27 +1107,30 @@ bool SyscallHandler::TrackMprotect(FEXCore::Core::InternalThreadState* Thread, v
 }
 
 void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
-                                 uint64_t NewAddress) {
+                                 uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutTouchedForceTSO) {
   OldSize = FEXCore::AlignUp(OldSize, FEXCore::Utils::FEX_PAGE_SIZE);
   NewSize = FEXCore::AlignUp(NewSize, FEXCore::Utils::FEX_PAGE_SIZE);
 
   const auto OldVMA = VMATracking.FindVMAEntry(OldAddress);
+  LOGMAN_THROW_A_FMT(OldVMA != VMATracking.VMAs.end(), "VMA Tracking corruption");
 
   const auto OldResource = OldVMA->second.Resource;
   const auto OldOffset = OldVMA->second.Offset + OldAddress - OldVMA->first;
   const auto OldFlags = OldVMA->second.Flags;
   const auto OldProt = OldVMA->second.Prot;
 
-  LOGMAN_THROW_A_FMT(OldVMA != VMATracking.VMAs.end(), "VMA Tracking corruption");
-
   const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
+  OutTouchedExecutable = OldProt.IsExecutable(ReadImpliesExec);
+  OutTouchedForceTSO = OldFlags.HasForceTSO;
 
   if (OldSize == 0) {
     // Mirror existing mapping
     // must be a shared mapping
     LOGMAN_THROW_A_FMT(OldResource != nullptr, "VMA Tracking error");
     LOGMAN_THROW_A_FMT(OldFlags.Shared, "VMA Tracking error");
-    VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, OldFlags, OldProt, ReadImpliesExec);
+    const auto AddTouch = VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, OldFlags, OldProt, ReadImpliesExec);
+    OutTouchedExecutable |= AddTouch.Executable;
+    OutTouchedForceTSO |= AddTouch.ForceTSO;
   } else {
 
 #ifndef MREMAP_DONTUNMAP
@@ -1033,15 +1138,19 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
 #define MREMAP_DONTUNMAP 4
 #endif
     if (!(flags & MREMAP_DONTUNMAP)) {
-      VMATracking.DeleteVMARange(CTX, OldAddress, OldSize, ReadImpliesExec, OldResource);
+      const auto DelTouch = VMATracking.DeleteVMARange(CTX, OldAddress, OldSize, ReadImpliesExec, OldResource);
+      OutTouchedExecutable |= DelTouch.Executable;
+      OutTouchedForceTSO |= DelTouch.ForceTSO;
     }
 
     // Make anonymous mapping
-    VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, OldFlags, OldProt, ReadImpliesExec);
+    const auto AddTouch = VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, OldFlags, OldProt, ReadImpliesExec);
+    OutTouchedExecutable |= AddTouch.Executable;
+    OutTouchedForceTSO |= AddTouch.ForceTSO;
   }
 }
 
-void SyscallHandler::TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length) {
+bool SyscallHandler::TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length) {
   VMATracking::MRID mrid {VMATracking::SpecialDev::SHM, static_cast<uint64_t>(shmid)};
 
   auto [Iter, IterEnd] = VMATracking.FindResources(mrid);
@@ -1050,12 +1159,15 @@ void SyscallHandler::TrackShmat(FEXCore::Core::InternalThreadState* Thread, int 
     Iter->second.Iterator = Iter;
   }
   auto Resource = &Iter->second;
-  VMATracking.TrackVMARange(CTX, Resource, shmaddr, 0, Length, VMATracking::VMAFlags::fromFlags(MAP_SHARED),
-                            VMATracking::VMAProt::fromSHM(shmflg), AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
+  const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
+  const auto ShmProt = VMATracking::VMAProt::fromSHM(shmflg);
+  const auto Touch =
+    VMATracking.TrackVMARange(CTX, Resource, shmaddr, 0, Length, VMATracking::VMAFlags::fromFlags(MAP_SHARED), ShmProt, ReadImpliesExec);
+  return Touch.Executable || ShmProt.IsExecutable(ReadImpliesExec);
 }
 
-uint64_t SyscallHandler::TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr) {
-  return VMATracking.DeleteSHMRegion(CTX, reinterpret_cast<uintptr_t>(shmaddr));
+VMATracking::SHMDeleteResult SyscallHandler::TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr) {
+  return VMATracking.DeleteSHMRegion(CTX, reinterpret_cast<uintptr_t>(shmaddr), AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
 }
 
 void SyscallHandler::TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice) {

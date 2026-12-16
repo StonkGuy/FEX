@@ -93,6 +93,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
   std::memset(KnownCachedBlocks, 0, sizeof(KnownCachedBlocks));
+  AllocateOffset = 0;
 }
 
 void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {

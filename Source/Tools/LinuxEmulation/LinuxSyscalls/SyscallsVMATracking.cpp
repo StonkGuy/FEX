@@ -41,6 +41,7 @@ auto VMAProt::fromSHM(int SHMFlg) -> VMAProt {
 auto VMAFlags::fromFlags(int Flags) -> VMAFlags {
   return VMAFlags {
     .Shared = (Flags & MAP_SHARED) != 0, // also includes MAP_SHARED_VALIDATE
+    .HasForceTSO = false,
   };
 }
 
@@ -175,11 +176,11 @@ VMATracking::VMACIterator VMATracking::FindVMAEntry(uint64_t GuestAddr) const {
 }
 
 // Set or Replace mappings in a range with a new mapping
-bool VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
-                                uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec) {
+VMATouchResult VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base,
+                                          uintptr_t Offset, uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec) {
   Mutex.check_lock_owned_by_self_as_write();
 
-  const bool TouchedExecutable = DeleteVMARange(CTX, Base, Length, ReadImpliesExec, MappedResource);
+  const auto Touched = DeleteVMARange(CTX, Base, Length, ReadImpliesExec, MappedResource);
 
   auto PrevResVMA = MappedResource ? MappedResource->FirstVMA : nullptr;
   auto NextResVMA = PrevResVMA ? PrevResVMA->ResourceNextVMA : nullptr;
@@ -202,20 +203,21 @@ bool VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* 
     ListInsertAfter(PrevResVMA, &Iter->second);
   }
 
-  return TouchedExecutable;
+  return Touched;
 }
 
 // Remove mappings in a range, possibly splitting them if needed and
 // freeing their associated MappedResource unless it is equal to PreservedMappedResource
-bool VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
-                                 MappedResource* PreservedMappedResource) {
+VMATouchResult VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
+                                           MappedResource* PreservedMappedResource) {
   Mutex.check_lock_owned_by_self_as_write();
 
   if (Length == 0) {
-    return false;
+    return {};
   }
 
   bool TouchedExecutable = false;
+  bool TouchedForceTSO = false;
   const auto Top = Base + Length;
 
   // find the first Mapping at or after the Range ends, or ::end()
@@ -236,6 +238,7 @@ bool VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
       break;
     } else {
       TouchedExecutable |= Current->Prot.IsExecutable(ReadImpliesExec);
+      TouchedForceTSO |= Current->Flags.HasForceTSO;
 
       const bool HasFirstPart = MapBase < Base;
       const bool HasTrailingPart = MapTop > Top;
@@ -302,7 +305,7 @@ bool VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
     }
   }
 
-  return TouchedExecutable;
+  return {TouchedExecutable, TouchedForceTSO};
 }
 
 void VMATracking::FlushPendingResourceDeletions() {
@@ -381,7 +384,7 @@ bool VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       // This will have the original VMA's protection flags.
 
       // Make new VMA with new flags, insert for length of range
-      auto NewOffset = OffsetDiff + CurrentBase;
+      auto NewOffset = OffsetDiff + Top;
       auto NewLength = CurrentTop - Top;
 
       auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
@@ -561,7 +564,7 @@ bool VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 }
 
 // This matches the peculiarities algorithm used in linux ksys_shmdt (linux kernel 5.16, ipc/shm.c)
-uintptr_t VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t Base) {
+SHMDeleteResult VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t Base, bool ReadImpliesExec) {
 
   // Find first VMA at or after Base
   // Iterate until first SHM VMA, with matching offset, get length
@@ -579,14 +582,16 @@ uintptr_t VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t
   }
 
   if (Entry == VMAs.end()) {
-    return 0;
+    return {};
   }
 
   const auto ShmLength = Entry->second.Resource->Iterator->second.Length;
   const auto Resource = Entry->second.Resource;
+  bool TouchedExecutable = false;
 
   do {
     if (Entry->second.Resource == Resource) {
+      TouchedExecutable |= Entry->second.Prot.IsExecutable(ReadImpliesExec);
       if (ListRemove(&Entry->second)) {
         auto Iter = Entry->second.Resource->Iterator;
         if (Entry->second.Resource->MappedFile && Entry->second.Resource->MappedFile->MappedCache) {
@@ -600,7 +605,7 @@ uintptr_t VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t
     }
   } while (Entry != VMAs.end() && (Entry->second.Base + Entry->second.Length - Base) <= ShmLength);
 
-  return ShmLength;
+  return {ShmLength, TouchedExecutable};
 }
 
 FEXCore::MappedCodeCacheFile* VMATracking::FindMappedCodeCacheByHostAddress(uintptr_t HostAddr) const {

@@ -250,6 +250,7 @@ public:
     std::optional<LateApplyExtendedVolatileMetadata> VolatileMetadata;
     bool OverwroteExecutable {};
     bool TargetExecutable {};
+    bool OverwroteForceTSO {};
   };
   TrackMmapResult TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot, int flags, int fd,
                             off_t offset, std::optional<FEXCore::ExecutableFileSectionInfo>& CachedSection);
@@ -257,10 +258,11 @@ public:
   void AddVirtualPage(FEXCore::Core::InternalThreadState* Thread, uint64_t addr, size_t length, int prot) override;
   using SyscallMmapInterface::AddVirtualPage;
 
-  bool TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
-  void TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags, uint64_t NewAddress);
-  void TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
-  uint64_t TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
+  VMATracking::VMATouchResult TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
+  void TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
+                   uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutTouchedForceTSO);
+  bool TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
+  VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
 
@@ -406,7 +408,6 @@ private:
   fextl::unique_ptr<FEX::HLE::MemAllocator> Alloc32Handler {};
   std::atomic<uint64_t> AnonSharedId {1};
   std::atomic<bool> AnyThreadHasReadImpliesExec {false};
-  std::atomic<bool> HasForceTSO {false};
 
   static inline uint64_t GetArg(bool Is64Bit, FEXCore::Core::CpuStateFrame* Frame, size_t Arg) {
     constexpr size_t SyscallArgs = 7;

@@ -84,8 +84,19 @@ union VMAProt {
 
 struct VMAFlags {
   bool Shared : 1;
+  bool HasForceTSO : 1;
 
   static VMAFlags fromFlags(int Flags);
+};
+
+struct VMATouchResult {
+  bool Executable {};
+  bool ForceTSO {};
+};
+
+struct SHMDeleteResult {
+  uintptr_t Length {};
+  bool Executable {};
 };
 
 struct VMAEntry {
@@ -121,16 +132,16 @@ struct VMATracking {
   // Primarily matches `mmap` semantics, but also used by `mremap`, and `shmat`, as they all can add new VMA ranges to be tracked.
   // Returns true if any pre-existing executable VMA in the range was overwritten.
   // - Mutex must be unique_locked before calling
-  bool TrackVMARange(FEXCore::Context::Context* Ctx, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset, uintptr_t Length,
-                     VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec);
+  VMATouchResult TrackVMARange(FEXCore::Context::Context* Ctx, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
+                               uintptr_t Length, VMAFlags Flags, VMAProt Prot, bool ReadImpliesExec);
 
   // Deletes a VMA range provided from tracking.
   // Matches `munmap` semantics, and `mremap` with `MREMAP_DONTUNMAP` flag set.
   // Deletes internal `MappedResource` that correlates with the range **unless** it matches `PreservedMappedResource`
-  // Returns true if any deleted or trimmed VMA in the range was executable.
+  // Returns whether any deleted or trimmed VMA in the range was executable or had ForceTSO metadata.
   // - Mutex must be unique_locked before calling
-  bool DeleteVMARange(FEXCore::Context::Context* Ctx, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
-                      MappedResource* PreservedMappedResource = nullptr);
+  VMATouchResult DeleteVMARange(FEXCore::Context::Context* Ctx, uintptr_t Base, uintptr_t Length, bool ReadImpliesExec,
+                                MappedResource* PreservedMappedResource = nullptr);
 
   // Changes the protections tracking for the VMA range provided.
   // Matches `mprotect` semantics.
@@ -141,8 +152,8 @@ struct VMATracking {
   // Deletes the SHM region mapped at Base from tracking.
   // Matches `shmdt` semantics.
   // - Mutex must be unique_locked before calling
-  // Returns the Size of the Shm or 0 if not found
-  uintptr_t DeleteSHMRegion(FEXCore::Context::Context* Ctx, uintptr_t Base);
+  // Returns the Size of the Shm (or 0 if not found) and whether any deleted VMA was executable.
+  SHMDeleteResult DeleteSHMRegion(FEXCore::Context::Context* Ctx, uintptr_t Base, bool ReadImpliesExec);
 
   // Adds a new `MappedResource` to track.
   inline auto InsertMappedResource(const MRID& mrid, MappedResource Resource) {

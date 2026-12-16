@@ -92,11 +92,12 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
     (void)::syscall(SYSCALL_DEF(personality), NewPersona);
 
     // Return the old persona while setting the new one.
-    auto OldPersona = Thread->persona;
-    Thread->persona = persona;
+    // Publish AnyThreadHasReadImpliesExec before updating Thread->persona so concurrent readers never miss it.
     if (persona & READ_IMPLIES_EXEC) {
       FEX::HLE::_SyscallHandler->SetAnyThreadHasReadImpliesExec();
     }
+    auto OldPersona = Thread->persona;
+    Thread->persona = persona;
     return OldPersona;
   });
 
