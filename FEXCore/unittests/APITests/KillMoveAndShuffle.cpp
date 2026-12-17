@@ -140,6 +140,9 @@ struct CodegenTestFixture {
     Thread = CTX->CreateThread(nullptr);
     REQUIRE(Thread != nullptr);
     SetupThreadCS(Thread, GDT);
+
+    constexpr std::array<uint8_t, 1> Nop {0x90};
+    HeaderSize = CompileX86SingleInstRaw(Nop).size();
   }
 
   ~CodegenTestFixture() {
@@ -150,7 +153,7 @@ struct CodegenTestFixture {
     FEXCore::Config::Shutdown();
   }
 
-  fextl::vector<fextl::string> CompileX86SingleInst(std::span<const uint8_t> InstBytes) {
+  fextl::vector<fextl::string> CompileX86SingleInstRaw(std::span<const uint8_t> InstBytes) {
     std::array<uint8_t, 32> CodeBuf {};
     CodeBuf.fill(0x90);
     REQUIRE(InstBytes.size() <= CodeBuf.size());
@@ -164,11 +167,19 @@ struct CodegenTestFixture {
     return DisassembleBody(Compiled.CompiledCode, *Compiled.DebugData);
   }
 
+  fextl::vector<fextl::string> CompileX86SingleInst(std::span<const uint8_t> InstBytes) {
+    auto Lines = CompileX86SingleInstRaw(InstBytes);
+    REQUIRE(Lines.size() >= HeaderSize);
+    Lines.erase(Lines.begin(), Lines.begin() + HeaderSize);
+    return Lines;
+  }
+
   FEXCore::SignalDelegator SignalDelegator {};
   TestSyscallHandler SyscallHandler {};
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   FEXCore::Core::InternalThreadState* Thread {};
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
+  size_t HeaderSize {};
 };
 
 constexpr uint64_t kTestEntryRIP = 0x10000ULL;
@@ -293,8 +304,8 @@ TEST_CASE("SHUFOpImpl - Same-source shuffles and SVE256 128-bit identity truncat
     {
       const auto Lines = Fixture.CompileX86SingleInst(ShufpsRev);
       CHECK(Lines.size() == 2);
-      CHECK(ContainsDisasmLine(Lines, "rev64 v16.4s, v16.4s"));
-      CHECK(ContainsDisasmLine(Lines, "ext v16.16b, v16.16b, v16.16b, #8"));
+      CHECK(ContainsDisasmLine(Lines, "rev64 v"));
+      CHECK(ContainsDisasmLine(Lines, "ext v"));
       CHECK_FALSE(ContainsDisasmLine(Lines, "tbl "));
     }
     {

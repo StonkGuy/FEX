@@ -13,7 +13,7 @@
       "FLAGM2",
       "FRINTTS"
     ],
-    "BinaryCacheVersion": 34091
+    "BinaryCacheVersion": 34347
   },
   "Instructions": {
     "vmovups xmm0, xmm0": {
@@ -2576,11 +2576,13 @@
       ]
     },
     "vshufps xmm0, xmm1, xmm1, 11100100b": {
-      "ExpectedInstructionCount": 0,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "Map 1 0b00 0xC6 128-bit same-source identity"
       ],
-      "ExpectedArm64ASM": []
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v17.16b"
+      ]
     },
     "vshufps ymm0, ymm1, ymm2, 00000000b": {
       "ExpectedInstructionCount": 12,
@@ -2734,11 +2736,13 @@
       ]
     },
     "vshufpd xmm0, xmm1, xmm1, 10b": {
-      "ExpectedInstructionCount": 0,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "Map 1 0b01 0xC6 128-bit same-source identity"
       ],
-      "ExpectedArm64ASM": []
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v17.16b"
+      ]
     },
     "vshufpd ymm0, ymm1, ymm2, 0000b": {
       "ExpectedInstructionCount": 1,
