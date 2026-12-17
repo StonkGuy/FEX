@@ -204,7 +204,8 @@ public:
    *
    * Pool allocator will not attempt to reclaim client owned buffers, would be unsafe to do so.
    */
-  constexpr static std::chrono::duration DURATION {std::chrono::seconds(5)};
+  constexpr static std::chrono::duration DURATION {std::chrono::seconds(2)};
+  constexpr static size_t MAX_WARM_UNCLAIMED_BUFFERS = 2;
 
 protected:
   IntrusivePooledAllocator() = default;
@@ -221,7 +222,6 @@ protected:
       for (auto it = ClaimedBuffers.begin(); it != ClaimedBuffers.end();) {
         // 1) Can't take anything that the client has still claimed
         // 2) Needs to still be last used beyond our time threshold
-        // 3) Only take the oldest buffer
         if ((*it)->CurrentClientOwnedFlag->load() == ClientFlags::FLAG_DISOWNED) {
           auto UsedTime = (*it)->LastUsed.load(std::memory_order_relaxed);
           if ((Now - UsedTime) >= DURATION) {
@@ -241,10 +241,10 @@ protected:
       }
     }
 
-    // Find an unclaimed buffer that is >= Size and Free up to one unclaimed buffer that has expired
+    // Find an unclaimed buffer that is >= Size and reclaim expired excess unclaimed buffers
     {
       // Walk all the allocations and find a buffer that fits
-      for (auto it = UnclaimedBuffers.begin(); it != BuffersEnd; ++it) {
+      for (auto it = UnclaimedBuffers.begin(); it != UnclaimedBuffers.end(); ++it) {
         if ((*it)->Size == Size) {
           BestFit = it;
           break;
@@ -256,40 +256,32 @@ protected:
       }
 
       // If we didn't have an exact fit then use an unsized fit
-      if (BestFit == BuffersEnd) {
+      if (BestFit == UnclaimedBuffers.end()) {
         BestFit = UnsizedFit;
       }
 
-      // Free up to one unclaimed buffer that has expired
-      {
-        std::chrono::time_point<ClockType> LRUTime {};
-        ContainerType::iterator LastUsed = BuffersEnd;
+      MemoryBuffer* Chosen = nullptr;
+      if (BestFit != UnclaimedBuffers.end()) {
+        Chosen = *BestFit;
+        UnclaimedBuffers.erase(BestFit);
+      }
 
-        // Walk all the allocations and find a buffer to erase
-        for (auto it = UnclaimedBuffers.begin(); it != UnclaimedBuffers.end(); ++it) {
-          // Ensure that the LRU value is past our duration threshold and isn't the one we are claiming
-          // Also only select a single memory region
-          if (it != BestFit) {
-            auto UsedTime = (*it)->LastUsed.load(std::memory_order_relaxed);
-            if ((Now - UsedTime) >= DURATION && UsedTime > LRUTime) {
-              LastUsed = it;
-              LRUTime = UsedTime;
-            }
+      // Free all expired unclaimed buffers above MAX_WARM_UNCLAIMED_BUFFERS
+      if (UnclaimedBuffers.size() > MAX_WARM_UNCLAIMED_BUFFERS) {
+        for (auto it = UnclaimedBuffers.begin(); it != UnclaimedBuffers.end() && UnclaimedBuffers.size() > MAX_WARM_UNCLAIMED_BUFFERS;) {
+          auto UsedTime = (*it)->LastUsed.load(std::memory_order_relaxed);
+          if ((Now - UsedTime) >= DURATION) {
+            Free((*it)->Ptr, (*it)->Size);
+            delete *it;
+            it = UnclaimedBuffers.erase(it);
+          } else {
+            ++it;
           }
-        }
-
-        // If we found a buffer then free it
-        if (LastUsed != BuffersEnd) {
-          Free((*LastUsed)->Ptr, (*LastUsed)->Size);
-          delete *LastUsed;
-          UnclaimedBuffers.erase(LastUsed);
         }
       }
 
-      if (BestFit != UnclaimedBuffers.end()) {
-        MemoryBuffer* Buffer = *BestFit;
-        UnclaimedBuffers.erase(BestFit);
-        return ClaimedBuffers.emplace(ClaimedBuffers.end(), Buffer);
+      if (Chosen) {
+        return ClaimedBuffers.emplace(ClaimedBuffers.end(), Chosen);
       }
     }
 
@@ -299,9 +291,14 @@ protected:
   }
 
   void UnclaimBufferImpl(ContainerType::iterator Buffer) {
-    (*Buffer)->CurrentClientOwnedFlag = nullptr;
-    UnclaimedBuffers.emplace_back(*Buffer);
+    MemoryBuffer* Buf = *Buffer;
+    Buf->CurrentClientOwnedFlag = nullptr;
+    Buf->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    UnclaimedBuffers.emplace_back(Buf);
     ClaimedBuffers.erase(Buffer);
+    if (UnclaimedBuffers.size() > MAX_WARM_UNCLAIMED_BUFFERS) {
+      Decommit(Buf->Ptr, Buf->Size);
+    }
   }
 
   void FreeAllBuffers() {
@@ -350,6 +347,8 @@ private:
    * @param Size buffer size
    */
   virtual void Free(void* Ptr, size_t Size) = 0;
+
+  virtual void Decommit(void* Ptr, size_t Size) {}
 };
 
 /**
@@ -399,6 +398,10 @@ private:
     FEXCore::Allocator::VirtualFree(Ptr, Size);
   }
 
+  void Decommit(void* Ptr, size_t Size) override {
+    FEXCore::Allocator::VirtualDontNeed(Ptr, Size);
+  }
+
   const char* Name {};
 };
 
@@ -433,6 +436,12 @@ private:
 
   void Free(void* Ptr, size_t Size) override {
     FEXCore::Allocator::VirtualFree(Ptr, Size);
+  }
+
+  void Decommit(void* Ptr, size_t Size) override {
+    if (Size > FEXCore::Utils::FEX_PAGE_SIZE) {
+      FEXCore::Allocator::VirtualDontNeed(Ptr, Size - FEXCore::Utils::FEX_PAGE_SIZE);
+    }
   }
 
   const char* Name {};

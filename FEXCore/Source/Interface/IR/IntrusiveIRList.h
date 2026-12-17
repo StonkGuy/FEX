@@ -134,7 +134,7 @@ public:
   }
 
 private:
-  Utils::PoolBufferWithTimedRetirement<uintptr_t, 5000, 500> PoolObject;
+  Utils::PoolBufferWithTimedRetirement<uintptr_t, 2000, 200> PoolObject;
 };
 
 class IRListView final {
