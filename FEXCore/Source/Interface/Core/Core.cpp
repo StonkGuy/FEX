@@ -1043,6 +1043,7 @@ __attribute__((noinline)) uintptr_t ContextImpl::LookupExistingBlockColdImpl(Con
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   }
 
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
   return CandidateHost;
 }
 
@@ -1073,7 +1074,7 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
   uint32_t ColdFlags = 0;
 
   auto* Thread = Frame->Thread;
-  if (Thread->ThreadStats || Thread->CPUBackend->HasCodeBufferUpdate()) {
+  if (Thread->CPUBackend->HasCodeBufferUpdate()) {
     ColdFlags = COLD_DO_LOOKUP;
   } else {
     auto* Shared = Thread->LookupCache->Shared;
@@ -1153,6 +1154,9 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
 
   if (ColdFlags != 0) {
     return LookupExistingBlockColdTail(UnlockCTX, Frame, GuestRIP, Host, ColdFlags);
+  }
+  if (auto* Stats = Frame->Thread->ThreadStats) {
+    Stats->AccumulatedCacheMissCount += 1;
   }
   return Host;
 }
