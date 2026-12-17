@@ -1279,14 +1279,12 @@ void SignalDelegator::PrepareForcedGuestSignal(FEX::HLE::ThreadStateObject* Thre
     return;
   }
 
-  if (MaybeIgnored) {
-    GuestSigAction Action {};
-    RegisterGuestSignalHandler(Signal, nullptr, &Action);
-    if (Action.sigaction_handler.handler == SIG_IGN) {
-      // force_sig_info_to_task(): a forced signal that is ignored gets the default disposition.
-      Action.sigaction_handler.handler = SIG_DFL;
-      RegisterGuestSignalHandler(Signal, &Action, nullptr);
-    }
+  GuestSigAction Action {};
+  RegisterGuestSignalHandler(Signal, nullptr, &Action);
+  if (Blocked || Action.sigaction_handler.handler == SIG_IGN) {
+    // force_sig_info_to_task(): a forced signal that is blocked or ignored gets the default disposition and is unblocked.
+    Action.sigaction_handler.handler = SIG_DFL;
+    RegisterGuestSignalHandler(Signal, &Action, nullptr);
   }
   if (Blocked) {
     GuestSigProcMask(Thread, SIG_UNBLOCK, &SignalMask, nullptr);
