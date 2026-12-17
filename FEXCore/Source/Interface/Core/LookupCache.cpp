@@ -63,15 +63,23 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   // Can end up being inefficient if we compile a small number of blocks per page
   PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
 
-  // L1 Cache: enable THP (MADV_HUGEPAGE) on the dense L1 lookup array to reduce dTLB pressure.
+  // L1 Cache: keep THP disabled until a thread promotes to >= 2 MiB to avoid per-thread 2 MiB fault bloat.
   L1Pointer = PageMemory + CODE_SIZE;
-  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THPControl::Enable);
   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
 
   VirtualMemSize = ctx->Config.VirtualMemSize;
 
   CurrentL1Entries = DynamicL1Cache() ? MIN_L1_ENTRIES : MAX_L1_ENTRIES;
   L1PointerMask = CurrentL1Entries - 1;
+
+  const size_t InitialL1Bytes = CurrentL1Entries * sizeof(LookupCacheEntry);
+  if (InitialL1Bytes >= L1_THP_PROMOTE_BYTES) {
+    FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), InitialL1Bytes, FEXCore::Allocator::THPControl::Enable);
+    L1THPEnabled = true;
+  } else {
+    FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THPControl::Disable);
+    L1THPEnabled = false;
+  }
 }
 
 LookupCache::~LookupCache() {

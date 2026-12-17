@@ -204,8 +204,9 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange hug
 }
 
 TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1024 steady_clock sampling") {
-  constexpr size_t InitialScaledMask = (32768 - 1) << 4;
-  constexpr size_t QuadrupledScaledMask = (131072 - 1) << 4;
+  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
+  constexpr size_t QuadrupledScaledMask = (32768 - 1) << 4;
+  constexpr size_t Step2ScaledMask = (131072 - 1) << 4;
   constexpr size_t MaxScaledMask = (524288 - 1) << 4;
   REQUIRE(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
 
@@ -215,7 +216,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
   }
   CHECK(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
 
-  // Sleep past SamplePeriod (250ms); the 2048th hit scales 4x (32768 -> 131072).
+  // Sleep past SamplePeriod (250ms); the 2048th hit scales 4x (8192 -> 32768).
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   constexpr uint64_t FinalGuest = 0x2000ULL;
   constexpr uint64_t FinalHost = 0xDEAD0000ULL;
@@ -231,12 +232,20 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
   }
   CHECK(Cache()->GetScaledL1PointerMask() == QuadrupledScaledMask);
 
-  // Next 250ms sample grows 4x to the 524288 cap, and subsequent samples remain capped.
+  // Next 250ms sample grows 4x (32768 -> 131072), then to the 524288 cap, and subsequent samples remain capped.
   for (size_t i = 0; i < 1023; ++i) {
     Cache()->UpdateDynamicL1Stats(Thread, 0x4000ULL + i * 16, 0x600000ULL + i * 16);
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   Cache()->UpdateDynamicL1Stats(Thread, 0x5000ULL, 0xBEEF0000ULL);
+  CHECK(Cache()->GetScaledL1PointerMask() == Step2ScaledMask);
+  CHECK(Thread->CurrentFrame->State.L1Mask == Step2ScaledMask);
+
+  for (size_t i = 0; i < 1023; ++i) {
+    Cache()->UpdateDynamicL1Stats(Thread, 0x5800ULL + i * 16, 0x680000ULL + i * 16);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  Cache()->UpdateDynamicL1Stats(Thread, 0x5E00ULL, 0xF00D0000ULL);
   CHECK(Cache()->GetScaledL1PointerMask() == MaxScaledMask);
   CHECK(Thread->CurrentFrame->State.L1Mask == MaxScaledMask);
 
@@ -377,7 +386,7 @@ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit t
   auto* Thread = CTX->CreateThread(nullptr);
   REQUIRE(Thread != nullptr);
 
-  constexpr size_t InitialScaledMask = (32768 - 1) << 4;
+  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
   REQUIRE(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
 
   for (size_t i = 0; i < 1023; ++i) {

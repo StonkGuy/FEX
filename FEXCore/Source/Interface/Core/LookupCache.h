@@ -722,6 +722,13 @@ private:
           CurrentL1Entries = std::min(CurrentL1Entries << 2, MAX_L1_ENTRIES);
           L1PointerMask = CurrentL1Entries - 1;
 
+          const size_t NewBytes = CurrentL1Entries * sizeof(LookupCacheEntry);
+          if (NewBytes >= L1_THP_PROMOTE_BYTES) {
+            FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), NewBytes,
+                                                  FEXCore::Allocator::THPControl::Enable);
+            L1THPEnabled = true;
+          }
+
           // Update the thread's L1 pointer mask to increase how much cache it uses.
           // Since we're in C-code, this is safe to update here.
           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
@@ -733,6 +740,16 @@ private:
         if (CurrentL1Entries > MIN_L1_ENTRIES) {
           CurrentL1Entries >>= 1;
           L1PointerMask = CurrentL1Entries - 1;
+
+          const size_t NewBytes = CurrentL1Entries * sizeof(LookupCacheEntry);
+          if (L1THPEnabled && NewBytes < L1_THP_PROMOTE_BYTES) {
+            FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE,
+                                                  FEXCore::Allocator::THPControl::Disable);
+            L1THPEnabled = false;
+          } else if (L1THPEnabled) {
+            FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer + NewBytes), MAX_L1_SIZE - NewBytes,
+                                                  FEXCore::Allocator::THPControl::Disable);
+          }
 
           // Madvise the entries that we are dropping. Gives the memory back to the OS.
           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
@@ -866,6 +883,7 @@ private:
 
   FEXCore::Context::ContextImpl* ctx;
   size_t CurrentL1Entries = MIN_L1_ENTRIES;
+  bool L1THPEnabled {false};
 #ifdef ARCHITECTURE_arm64
   uint64_t LastPeriodCycles {};
 #else
@@ -875,10 +893,11 @@ private:
   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
 
-  // Start with 32k entries in L1 (512 KiB per thread) to avoid cold ramp-up churn.
+  // Start with 8k entries in L1 (128 KiB per thread) to avoid cold/idle thread THP bloat.
   // Cap at 512k entries (8 MiB per thread) to bound multi-thread RAM and stay L2-friendly.
-  constexpr static size_t MIN_L1_ENTRIES = 32 * 1024;  // Must be a power of 2
+  constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;   // Must be a power of 2
   constexpr static size_t MAX_L1_ENTRIES = 512 * 1024; // Must be a power of 2
+  constexpr static size_t L1_THP_PROMOTE_BYTES = 2 * 1024 * 1024;
 
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
