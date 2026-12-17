@@ -33,6 +33,18 @@ $end_info$
 #include <Linux/Utils/ELFParser.h>
 
 namespace FEX::HLE {
+static bool ResourceHasOtherExecutableMirror(const VMATracking::MappedResource* Resource, uint64_t SelfBase, bool ReadImpliesExec) {
+  if (!Resource) {
+    return false;
+  }
+  for (const auto* VMA = Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
+    if (VMA->Base != SelfBase && VMA->Prot.IsExecutable(ReadImpliesExec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThreadState& Thread, FEXCore::MappedCodeCacheFile& Code,
                                                    uintptr_t FaultAddress) {
   FEXCORE_PROFILE_SCOPED("Load code cache page");
@@ -174,6 +186,22 @@ void SyscallHandler::PrepareGuestBufferForKernelWrite(FEXCore::Core::InternalThr
   // Exclusive page-aligned end; the last page of the address space is never guest memory.
   const uint64_t End = FEXCore::AlignDown(Last, FEXCore::Utils::FEX_PAGE_SIZE) + (Last >= UINT64_MAX - FEXCore::Utils::FEX_PAGE_SIZE ? 0 : FEXCore::Utils::FEX_PAGE_SIZE);
 
+  // Lock-free fast path for <= 64 KiB buffers: if no page in [Start, End) has ever been write-protected
+  // (or mapped as a writable shared mirror), kernel writes cannot hit SMC protection.
+  if (End > Start && (End - Start) <= 64 * 1024 && !HasUnbloomedSharedMirror.load(std::memory_order_acquire)) [[likely]] {
+    bool MayContainProtectedPage = false;
+    for (uint64_t Page = Start; Page < End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+      const size_t Bit = ProtectedCodePageBit(Page);
+      if ((ProtectedCodePageBloom[Bit >> 6].load(std::memory_order_acquire) & (1ULL << (Bit & 63))) != 0) {
+        MayContainProtectedPage = true;
+        break;
+      }
+    }
+    if (!MayContainProtectedPage) [[likely]] {
+      return;
+    }
+  }
+
   auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
 
   // upper_bound gives the first VMA starting after Start; the one before it may still contain Start.
@@ -271,12 +299,15 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
               const auto MirroredBase = std::max(VMAOffsetBase, OffsetBase);
               const auto MirroredSize = std::min(OffsetTop, VMAOffsetTop) - MirroredBase;
 
-              auto rv = mprotect((void*)(MirroredBase - VMAOffsetBase + VMABase), MirroredSize, PROT_READ);
+              const uint64_t MirrorAddr = MirroredBase - VMAOffsetBase + VMABase;
+              MarkProtectedCodePagesInBloom(MirrorAddr, MirroredSize);
+              auto rv = mprotect(reinterpret_cast<void*>(MirrorAddr), MirroredSize, PROT_READ);
               LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", MirroredBase, MirroredSize);
             }
           } while ((VMA = VMA->ResourceNextVMA));
 
         } else if (Mapping->second.Prot.Writable) {
+          MarkProtectedCodePagesInBloom(ProtectBase, ProtectSize);
           int rv = mprotect((void*)ProtectBase, ProtectSize, PROT_READ);
 
           LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", ProtectBase, ProtectSize);
@@ -1070,6 +1101,13 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
   Flags.HasForceTSO = VolatileMetadata.has_value();
   const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
   const auto Touch = VMATracking.TrackVMARange(CTX, Resource, addr, offset, Size, Flags, ProtMapping, ReadImpliesExec, &DeferredDeletions);
+  if ((flags & MAP_SHARED) && ProtMapping.Writable && ResourceHasOtherExecutableMirror(Resource, addr, ReadImpliesExec)) {
+    if (Size <= 64ULL * 1024 * 1024) {
+      MarkProtectedCodePagesInBloom(addr, Size);
+    } else {
+      HasUnbloomedSharedMirror.store(true, std::memory_order_release);
+    }
+  }
   const bool OverwroteExecutable = Touch.Executable;
   const bool OverwroteForceTSO = Touch.ForceTSO;
   const bool TargetExecutable = ProtMapping.IsExecutable(ReadImpliesExec);
@@ -1167,6 +1205,13 @@ SyscallHandler::TrackMremapResult SyscallHandler::TrackMremap(FEXCore::Core::Int
     Res.AddTouch =
       VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, NewFlags, OldProt, ReadImpliesExec, &DeferredDeletions);
   }
+  if (OldFlags.Shared && OldProt.Writable && ResourceHasOtherExecutableMirror(OldResource, NewAddress, ReadImpliesExec)) {
+    if (NewSize <= 64ULL * 1024 * 1024) {
+      MarkProtectedCodePagesInBloom(NewAddress, NewSize);
+    } else {
+      HasUnbloomedSharedMirror.store(true, std::memory_order_release);
+    }
+  }
   return Res;
 }
 
@@ -1184,6 +1229,14 @@ VMATracking::VMATouchResult SyscallHandler::TrackShmat(FEXCore::Core::InternalTh
   const auto ShmProt = VMATracking::VMAProt::fromSHM(shmflg);
   auto Touch = VMATracking.TrackVMARange(CTX, Resource, shmaddr, 0, Length, VMATracking::VMAFlags::fromFlags(MAP_SHARED), ShmProt,
                                          ReadImpliesExec, &DeferredDeletions);
+  if (ShmProt.Writable && ResourceHasOtherExecutableMirror(Resource, shmaddr, ReadImpliesExec)) {
+    const uint64_t AlignedLen = FEXCore::AlignUp(Length, FEXCore::Utils::FEX_PAGE_SIZE);
+    if (AlignedLen <= 64ULL * 1024 * 1024) {
+      MarkProtectedCodePagesInBloom(shmaddr, AlignedLen);
+    } else {
+      HasUnbloomedSharedMirror.store(true, std::memory_order_release);
+    }
+  }
   Touch.Executable |= ShmProt.IsExecutable(ReadImpliesExec);
   return Touch;
 }

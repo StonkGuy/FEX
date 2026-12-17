@@ -406,6 +406,33 @@ private:
   // Pages that keep taking SMC write faults; verified by the JIT instead of being write-protected.
   SMCHotPageTracker SMCHotPages;
 
+  // Monotonic 8 KiB bloom filter of guest pages that have been write-protected by SMCChecks=mtrack
+  // (or mapped as writable shared mirrors). Zero false negatives for PrepareGuestBufferForKernelWrite.
+  static constexpr size_t PROTECTED_CODE_BLOOM_WORDS = 1024;
+  static constexpr size_t PROTECTED_CODE_BLOOM_BITS = PROTECTED_CODE_BLOOM_WORDS * 64;
+  std::array<std::atomic<uint64_t>, PROTECTED_CODE_BLOOM_WORDS> ProtectedCodePageBloom {};
+  std::atomic<bool> HasUnbloomedSharedMirror {false};
+
+  static inline size_t ProtectedCodePageBit(uint64_t PageAddr) {
+    return static_cast<size_t>(((PageAddr >> 12) ^ (PageAddr >> 28)) & (PROTECTED_CODE_BLOOM_BITS - 1));
+  }
+
+  inline void MarkProtectedCodePagesInBloom(uint64_t Start, uint64_t Length) {
+    if (Length == 0) {
+      return;
+    }
+    const uint64_t Base = Start & FEXCore::Utils::FEX_PAGE_MASK;
+    const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
+    const uint64_t EndPage = Last & FEXCore::Utils::FEX_PAGE_MASK;
+    for (uint64_t Page = Base;; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+      const size_t Bit = ProtectedCodePageBit(Page);
+      ProtectedCodePageBloom[Bit >> 6].fetch_or(1ULL << (Bit & 63), std::memory_order_acq_rel);
+      if (Page >= EndPage) {
+        break;
+      }
+    }
+  }
+
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};
 
