@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <iterator>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace FEXCore {
@@ -59,6 +60,24 @@ public:
     } else {
       Count = 0;
     }
+  }
+
+  void resize(size_t NewSize) {
+    if (Spilled) {
+      Heap.resize(NewSize);
+      return;
+    }
+    if (NewSize <= InlineCap) {
+      if (NewSize > Count) {
+        std::fill(Inline.data() + Count, Inline.data() + NewSize, T {});
+      } else if constexpr (!std::is_trivially_destructible_v<T>) {
+        std::fill(Inline.data() + NewSize, Inline.data() + Count, T {});
+      }
+      Count = NewSize;
+      return;
+    }
+    SpillToHeap(NewSize);
+    Heap.resize(NewSize);
   }
 
   void reserve(size_t NewCap) {

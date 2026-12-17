@@ -295,20 +295,18 @@ struct GuestToHostMap {
     }
     Result.FoundCode = detail::InvalidatePageMapRange(CodePages, Start, Length, [&](const auto& Entrypoints) {
       ++Result.InvalidatedPageCount;
+      Result.InvalidatedEntries.reserve(Result.InvalidatedEntries.size() + Entrypoints.size());
       for (const auto& Entry : Entrypoints) {
         Erase(Entry, lk);
-        if (!Result.Overflowed) {
-          auto Span = Result.InvalidatedEntries.span();
-          if (std::find(Span.begin(), Span.end(), Entry) == Span.end()) {
-            if (Result.InvalidatedEntries.size() < FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit) {
-              Result.InvalidatedEntries.push_back(Entry);
-            } else {
-              Result.Overflowed = true;
-            }
-          }
-        }
+        Result.InvalidatedEntries.push_back(Entry);
       }
     });
+    if (Result.InvalidatedEntries.size() > 1) {
+      auto Span = Result.InvalidatedEntries.span();
+      std::sort(Span.begin(), Span.end());
+      auto End = std::unique(Span.begin(), Span.end());
+      Result.InvalidatedEntries.resize(static_cast<size_t>(End - Span.begin()));
+    }
     return Result;
   }
 
@@ -655,22 +653,35 @@ public:
     }
 
     if (Result.Overflowed) {
-      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+      // Legacy full-cache fallback: zero GuestCode only (leaving HostCode, PagePointer, and AllocateOffset
+      // intact for concurrent lock-free L1/L2 readers on live threads).
+      auto* L1 = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
+      for (size_t i = 0; i < CurrentL1Entries; ++i) {
+        if (L1[i].GuestCode != 0) {
+          L1[i].GuestCode = 0;
+        }
+      }
       if (!DisableL2Cache()) {
-        FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
-                                            VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
-        AllocateOffset = 0;
+        auto* L2Entries = reinterpret_cast<LookupCacheEntry*>(PageMemory);
+        const size_t L2Count = AllocateOffset / sizeof(LookupCacheEntry);
+        for (size_t i = 0; i < L2Count; ++i) {
+          if (L2Entries[i].GuestCode != 0) {
+            L2Entries[i].GuestCode = 0;
+          }
+        }
       }
       return true;
     }
 
     bool NeedsCallRetFlush = false;
     for (const uint64_t Entry : Result.InvalidatedEntries.span()) {
-      InvalidateCacheNoLock(Entry);
-      NeedsCallRetFlush |= HasTouchedCodePage(Entry >> 12);
+      if (HasTouchedCodePage(Entry >> 12)) {
+        InvalidateCacheNoLock(Entry);
+        NeedsCallRetFlush = true;
+      }
     }
 
-    if (!NeedsCallRetFlush) {
+    if (!NeedsCallRetFlush && Result.InvalidatedEntries.empty()) {
       const uint64_t StartPage = Start >> 12;
       const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
       const uint64_t EndPage = Last >> 12;

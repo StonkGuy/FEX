@@ -1316,6 +1316,7 @@ FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffers
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
   std::scoped_lock lk {CodeBufferListLock};
   FEXCore::Context::CodeRangeInvalidationResult Combined {};
+  size_t MatchingBuffers = 0;
   auto it = CodeBufferList.begin();
   while (it != CodeBufferList.end()) {
     if (auto Strong = it->lock()) {
@@ -1323,26 +1324,31 @@ FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffers
       if (Sub.FoundCode) {
         Combined.FoundCode = true;
         Combined.InvalidatedPageCount += Sub.InvalidatedPageCount;
-        if (Sub.Overflowed) {
-          Combined.Overflowed = true;
-        } else if (!Combined.Overflowed) {
-          for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
-            auto Span = Combined.InvalidatedEntries.span();
-            if (std::find(Span.begin(), Span.end(), Entry) == Span.end()) {
-              if (Combined.InvalidatedEntries.size() < FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit) {
-                Combined.InvalidatedEntries.push_back(Entry);
-              } else {
-                Combined.Overflowed = true;
-                break;
-              }
+        Combined.Overflowed |= Sub.Overflowed;
+        if (!Combined.Overflowed) {
+          if (MatchingBuffers == 0) {
+            Combined.InvalidatedEntries = std::move(Sub.InvalidatedEntries);
+          } else {
+            Combined.InvalidatedEntries.reserve(Combined.InvalidatedEntries.size() + Sub.InvalidatedEntries.size());
+            for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
+              Combined.InvalidatedEntries.push_back(Entry);
             }
           }
+        } else {
+          Combined.InvalidatedEntries.clear();
         }
+        ++MatchingBuffers;
       }
       it++;
     } else {
       it = CodeBufferList.erase(it);
     }
+  }
+  if (MatchingBuffers > 1 && Combined.InvalidatedEntries.size() > 1) {
+    auto Span = Combined.InvalidatedEntries.span();
+    std::sort(Span.begin(), Span.end());
+    auto End = std::unique(Span.begin(), Span.end());
+    Combined.InvalidatedEntries.resize(static_cast<size_t>(End - Span.begin()));
   }
   return Combined;
 }

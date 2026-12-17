@@ -508,7 +508,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom inv
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
 
-  // (d) Overflow invalidation (> 64 entries) clears L1/L2 via VirtualDontNeed on touched thread and skips untouched thread.
+  // (d) Large invalidation (> 64 entries) spills InvalidatedEntries to heap, invalidates touched threads, and skips untouched pages/threads.
   constexpr size_t OverflowCount = FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit + 16;
   {
     auto wlk = Cache()->AcquireWriteLock(Thread);
@@ -521,10 +521,40 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom inv
   }
   const auto ResOverflow = Cache()->Shared->InvalidateRange(0x200000ULL, 0x1000ULL);
   CHECK(ResOverflow.FoundCode);
-  CHECK(ResOverflow.Overflowed);
+  CHECK_FALSE(ResOverflow.Overflowed);
+  CHECK(ResOverflow.InvalidatedEntries.size() == OverflowCount);
   CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
+  {
+    const std::array<uint64_t, 1> UnrelatedPage {0x900000ULL};
+    OtherThread->LookupCache->AddBlockMapping(OtherThread, 0x900000ULL, UnrelatedPage, reinterpret_cast<void*>(0x99990000ULL));
+    CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
+    const auto* OtherL1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(OtherThread->LookupCache->GetL1Pointer());
+    CHECK(OtherL1[OtherThread->LookupCache->L1Index(0x900000ULL)].GuestCode == 0x900000ULL);
+    auto lk = OtherThread->LookupCache->AcquireWriteLock();
+    OtherThread->LookupCache->ClearThreadLocalCaches(lk);
+  }
   CHECK(Cache()->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
   CHECK_FALSE(HasL1Entry(0x200000ULL));
+  CHECK_FALSE(HasL1Entry(0x200000ULL + (OverflowCount - 1) * 0x20ULL));
+  {
+    const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
+    CHECK(L1[Cache()->L1Index(0x200000ULL)].HostCode != 0);
+  }
+
+  // (d2) Explicit Overflowed=true fallback zeros GuestCode in L1/L2 while preserving L1 HostCode and skipping untouched threads.
+  const std::array<uint64_t, 1> FallbackPage {0x300000ULL};
+  InsertAndCacheInL1L2(0x300000ULL, FallbackPage, 0x55550000ULL);
+  FEXCore::Context::CodeRangeInvalidationResult FallbackResult {};
+  FallbackResult.FoundCode = true;
+  FallbackResult.Overflowed = true;
+  CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x300000ULL, 0x1000ULL, FallbackResult));
+  CHECK(Cache()->InvalidateCacheRangeNoLock(0x300000ULL, 0x1000ULL, FallbackResult));
+  CHECK_FALSE(HasL1Entry(0x300000ULL));
+  CHECK_FALSE(HasL2Entry(0x300000ULL));
+  {
+    const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
+    CHECK(L1[Cache()->L1Index(0x300000ULL)].HostCode == 0x55550000ULL);
+  }
 
   // (e) Warm FastL3Table hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
   {
