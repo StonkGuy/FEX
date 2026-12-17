@@ -157,9 +157,10 @@ public:
   /// thread). Cheaper than visiting every thread: it only bumps an epoch that the threads compare when they next decode.
   FEX_DEFAULT_VISIBILITY virtual void InvalidateExecutableRangeCaches() = 0;
 
-  /// Drops translated code in the range from every code buffer. Returns the invalidated block entrypoints (up to
-  /// InlineEntryLimit before setting Overflowed) and whether any translated code was found; when FoundCode is false no
-  /// thread's lookup caches can refer to the range either (see InvalidateThreadCachedCodeRange).
+  /// Drops translated code in the range from every code buffer. Returns the invalidated block entrypoints
+  /// (stored inline up to InlineEntryLimit and spilled to heap if larger) and whether any translated code
+  /// was found; when FoundCode is false no thread's lookup caches can refer to the range either (see
+  /// InvalidateThreadCachedCodeRange).
   FEX_DEFAULT_VISIBILITY virtual CodeRangeInvalidationResult InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
   FEX_DEFAULT_VISIBILITY virtual void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start,
                                                                       uint64_t Length, const CodeRangeInvalidationResult& Result) = 0;

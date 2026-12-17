@@ -1329,7 +1329,6 @@ FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffers
           if (MatchingBuffers == 0) {
             Combined.InvalidatedEntries = std::move(Sub.InvalidatedEntries);
           } else {
-            Combined.InvalidatedEntries.reserve(Combined.InvalidatedEntries.size() + Sub.InvalidatedEntries.size());
             for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
               Combined.InvalidatedEntries.push_back(Entry);
             }

@@ -295,7 +295,6 @@ struct GuestToHostMap {
     }
     Result.FoundCode = detail::InvalidatePageMapRange(CodePages, Start, Length, [&](const auto& Entrypoints) {
       ++Result.InvalidatedPageCount;
-      Result.InvalidatedEntries.reserve(Result.InvalidatedEntries.size() + Entrypoints.size());
       for (const auto& Entry : Entrypoints) {
         Erase(Entry, lk);
         Result.InvalidatedEntries.push_back(Entry);
