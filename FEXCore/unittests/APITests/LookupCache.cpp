@@ -557,14 +557,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom inv
   }
 
   // (e) Warm FastL3Table hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
-  {
-    auto wlk = Cache()->AcquireWriteLock(Thread);
-    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
-    Cache()->AddBlockMapping(GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2), wlk);
-  }
-  REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
-  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
-  REQUIRE(HasL2Entry(GuestAddr, HostAddr2));
+  InsertAndCacheInL1L2(GuestAddr, Pages2, HostAddr2);
   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr2));
   {
