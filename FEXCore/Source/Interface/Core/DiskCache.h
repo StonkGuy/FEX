@@ -187,6 +187,7 @@ namespace DiskCache {
     ssize_t Size();
     bool ReadAll(fextl::vector<uint8_t>& Out); // from first blob
     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+    bool WriteRaw(std::span<const uint8_t> Data, uint64_t Offset);
     bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
 #ifndef _WIN32
     void CloseAfterFork() {
@@ -204,12 +205,22 @@ namespace DiskCache {
 
   class IndexedDB {
   public:
+    struct BatchStoreEntry {
+      const MesaFOZ::foz_payload_key* UniqueKey {};
+      uint64_t LookupKey {};
+      std::span<const uint8_t> Blob;
+      std::span<const uint8_t> IndexBlob;
+      uint64_t OutBlobOffset {};
+      bool Success {false};
+    };
+
     ~IndexedDB();
     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
+    void StoreCacheBlobBatch(std::span<BatchStoreEntry> Entries);
     bool Full() const {
       return MaxSizeReached;
     }
@@ -238,6 +249,8 @@ namespace DiskCache {
     uint64_t CacheFileMappingSize = 0;
     std::atomic<uint64_t> CacheFileSize {};
     FOZFile IndexFOZ;
+    fextl::vector<uint8_t> CacheStageBuffer;
+    fextl::vector<uint8_t> IndexStageBuffer;
     bool ReadOnly = false;
     bool MaxSizeReached = false;
 
@@ -254,8 +267,8 @@ namespace DiskCache {
     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
                   const std::optional<ExecutableFileSectionInfo>& Region);
     bool Store(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
-               const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
-               std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+               const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t GuestCodeKey, uint64_t GuestCodeStart,
+               uint64_t GuestCodeLength, const CPU::CPUBackend::CompiledCode& CompiledCode,
                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
 
     bool IsWritingDiskCache() const {

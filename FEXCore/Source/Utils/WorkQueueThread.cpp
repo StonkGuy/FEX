@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <FEXCore/Utils/WorkQueueThread.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/fextl/vector.h>
 
 namespace FEXCore {
 
@@ -30,8 +31,13 @@ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
 }
 
 void WorkQueueThread::ThreadProc() {
+  constexpr size_t MAX_BATCH_SIZE = 64;
+  fextl::vector<fextl::unique_ptr<WorkItem>> OwnedBatch;
+  fextl::vector<WorkItem*> BatchPtrs;
+  OwnedBatch.reserve(MAX_BATCH_SIZE);
+  BatchPtrs.reserve(MAX_BATCH_SIZE);
+
   while (true) {
-    fextl::unique_ptr<WorkItem> Work;
     {
       std::unique_lock lk {Mutex};
       while (!(Stop || !Queue.empty())) {
@@ -43,12 +49,30 @@ void WorkQueueThread::ThreadProc() {
         return;
       }
 
-      Work = std::move(Queue.front());
+      auto First = std::move(Queue.front());
       Queue.pop_front();
+      if (First->IsBatchable()) {
+        OwnedBatch.push_back(std::move(First));
+        while (OwnedBatch.size() < MAX_BATCH_SIZE && !Queue.empty() && Queue.front()->IsBatchable()) {
+          OwnedBatch.push_back(std::move(Queue.front()));
+          Queue.pop_front();
+        }
+      } else {
+        OwnedBatch.push_back(std::move(First));
+      }
     }
 
-    Work->Run();
-    // Work is destroyed here
+    if (OwnedBatch.size() == 1) {
+      OwnedBatch[0]->Run();
+    } else {
+      BatchPtrs.clear();
+      for (const auto& Item : OwnedBatch) {
+        BatchPtrs.push_back(Item.get());
+      }
+      OwnedBatch[0]->RunBatch(BatchPtrs);
+      BatchPtrs.clear();
+    }
+    OwnedBatch.clear();
   }
 }
 

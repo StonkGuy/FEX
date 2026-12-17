@@ -1254,12 +1254,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;
       }
-      // A copy of the guest code: another guest thread can revoke its pages meanwhile (see FaultSafeRead).
-      fextl::vector<uint8_t> GuestCodeCopy(Length);
-      if (FEXCore::Utils::FaultSafeRead::Copy(GuestCodeCopy.data(), reinterpret_cast<const void*>(StartAddr), Length)) {
-        std::span<const uint8_t> GuestCode = GuestCodeCopy;
-        DiskCache.Store(Thread, RangeInfo, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
-      }
+      DiskCache.Store(Thread, RangeInfo, Region, GuestRIP, *DiskCacheGuestCodeKey, StartAddr, Length, CompiledCode, Relocations, BlockInfo);
     }
 
     if (CodeMapWriter && Region && Region->FileStartVA != 0) {

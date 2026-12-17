@@ -7,15 +7,24 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <span>
 
 namespace FEXCore {
 
 class WorkQueueThread {
 public:
-  // destroyed after Run()
+  // destroyed after Run() / RunBatch()
   struct WorkItem {
     virtual ~WorkItem() = default;
     virtual void Run() = 0;
+    virtual bool IsBatchable() const {
+      return false;
+    }
+    virtual void RunBatch(std::span<WorkItem*> Items) {
+      for (auto* Item : Items) {
+        Item->Run();
+      }
+    }
   };
 
   WorkQueueThread(FEXCore::Threads::Flags Flags = {}, const char* ThreadName = nullptr);
