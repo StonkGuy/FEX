@@ -92,6 +92,7 @@ public:
 
   void ResetExecutableRangeCache() {
     ExecutableRangeBase = ExecutableRangeEnd = 0;
+    FetchLen = 0;
   }
 
   uint64_t ExecutableRangeEpochSeen {};
@@ -126,6 +127,7 @@ private:
   // Size: Returns Size if able to decode all bytes.
   // Negative: Number of bytes that failed to decode.
   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+  bool RefillFetchBuffer(uint64_t GuestAddr, uintptr_t HostAddr);
 
   uint8_t ReadByte();
   std::optional<uint8_t> PeekByte(uint8_t Offset);
@@ -161,6 +163,12 @@ private:
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
+
+  static constexpr size_t FETCH_BUF_SIZE = 64;
+  uint8_t FetchBuf[FETCH_BUF_SIZE] {};
+  uint64_t FetchGuestBase {};
+  uintptr_t FetchHostBase {};
+  uint32_t FetchLen {};
   bool HitNonExecutableRange {};
   bool HitInstructionLengthLimit {};
   bool HitBadRelocation {};

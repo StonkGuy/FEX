@@ -157,12 +157,62 @@ uint8_t Decoder::ReadByte() {
   return *Byte;
 }
 
+bool Decoder::RefillFetchBuffer(uint64_t GuestAddr, uintptr_t HostAddr) {
+  if (Thread->CurrentFrame->State.Dr7) [[unlikely]] {
+    return false;
+  }
+
+  const size_t GuestPageRem = FEXCore::Utils::FEX_PAGE_SIZE - (GuestAddr & ~FEXCore::Utils::FEX_PAGE_MASK);
+  const size_t HostPageRem = FEXCore::Utils::FEX_PAGE_SIZE - (HostAddr & ~FEXCore::Utils::FEX_PAGE_MASK);
+  size_t Want = std::min<size_t>({FETCH_BUF_SIZE, GuestPageRem, HostPageRem});
+  if (GuestAddr > UINT64_MAX - Want) {
+    Want = static_cast<size_t>(UINT64_MAX - GuestAddr);
+    if (Want == 0) {
+      FetchLen = 0;
+      return false;
+    }
+  }
+  if (HostAddr > UINTPTR_MAX - Want) {
+    Want = static_cast<size_t>(UINTPTR_MAX - HostAddr);
+    if (Want == 0) {
+      FetchLen = 0;
+      return false;
+    }
+  }
+
+  if (CheckRangeExecutable(GuestAddr, Want) != static_cast<int32_t>(Want)) {
+    FetchLen = 0;
+    return false;
+  }
+  if (!FEXCore::Utils::FaultSafeRead::Copy(FetchBuf, reinterpret_cast<const void*>(HostAddr), Want)) {
+    FetchLen = 0;
+    return false;
+  }
+
+  FetchGuestBase = GuestAddr;
+  FetchHostBase = HostAddr;
+  FetchLen = static_cast<uint32_t>(Want);
+  return true;
+}
+
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
-  uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+  const uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+  const uintptr_t HostAddress = reinterpret_cast<uintptr_t>(&InstStream.AdjustedInstStream[InstructionSize + Offset]);
+
+  if (Thread->CurrentFrame->State.Dr7 == 0) [[likely]] {
+    const uint64_t BufOff = ByteAddress - FetchGuestBase;
+    if (BufOff < FetchLen && HostAddress == FetchHostBase + BufOff) [[likely]] {
+      return FetchBuf[BufOff];
+    }
+    if (RefillFetchBuffer(ByteAddress, HostAddress)) {
+      return FetchBuf[0];
+    }
+  }
+
   uint8_t Byte;
   // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
   if (CheckRangeExecutable(ByteAddress, 1) == 1 &&
-      FEXCore::Utils::FaultSafeRead::Copy(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
+      FEXCore::Utils::FaultSafeRead::Copy(&Byte, reinterpret_cast<const void*>(HostAddress), 1)) {
     return Byte;
   } else {
     return std::nullopt;
@@ -188,16 +238,35 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     HitInstructionLengthLimit = true;
     Res = 0;
   } else {
-    ReadableSize = CheckRangeExecutable(Address, Size);
-    // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
-    // A read that faults counts as no byte of the field read.
-    if (ReadableSize == Size && !FEXCore::Utils::FaultSafeRead::Copy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
-      ReadableSize = 0;
+    const uintptr_t HostAddress = reinterpret_cast<uintptr_t>(&InstStream.AdjustedInstStream[InstructionSize]);
+    bool ReadFromCache = false;
+    if (Thread->CurrentFrame->State.Dr7 == 0) [[likely]] {
+      const uint64_t BufOff = Address - FetchGuestBase;
+      if (BufOff < FetchLen && (FetchLen - BufOff) >= Size && HostAddress == FetchHostBase + BufOff) [[likely]] {
+        memcpy(&Res, &FetchBuf[BufOff], Size);
+        ReadableSize = Size;
+        ReadFromCache = true;
+      } else if (((Address ^ (Address + Size - 1)) & FEXCore::Utils::FEX_PAGE_MASK) == 0 &&
+                 ((HostAddress ^ (HostAddress + Size - 1)) & FEXCore::Utils::FEX_PAGE_MASK) == 0 &&
+                 RefillFetchBuffer(Address, HostAddress) && FetchLen >= Size) {
+        memcpy(&Res, FetchBuf, Size);
+        ReadableSize = Size;
+        ReadFromCache = true;
+      }
     }
-    if (ReadableSize != Size) {
-      HitNonExecutableRange = true;
-      // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
-      Res = 0;
+
+    if (!ReadFromCache) {
+      ReadableSize = CheckRangeExecutable(Address, Size);
+      // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
+      // A read that faults counts as no byte of the field read.
+      if (ReadableSize == Size && !FEXCore::Utils::FaultSafeRead::Copy(&Res, reinterpret_cast<const void*>(HostAddress), Size)) {
+        ReadableSize = 0;
+      }
+      if (ReadableSize != Size) {
+        HitNonExecutableRange = true;
+        // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+        Res = 0;
+      }
     }
   }
 
@@ -1597,6 +1666,7 @@ void Decoder::PruneInlinedBranchDataMasks() {
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+  FetchLen = 0;
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -1639,6 +1709,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       // Do a bit of pointer math to figure out where we are in code
       InstStream = AdjustAddrForSpecialRegion(_InstStream, EntryPoint, RIPToDecode);
+      FetchLen = 0;
     } else if (BlockResume != -1) {
       BlockIt = BlockInfo.Blocks.begin() + BlockResume;
       BlockResume = -1;
@@ -1819,6 +1890,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   Paused = false;
   BlockResume = -1;
   DecodedSize = 0;
+  FetchLen = 0;
   if (MaxInst == 0) {
     MaxInst = CTX->Config.MaxInstPerBlock;
   }
