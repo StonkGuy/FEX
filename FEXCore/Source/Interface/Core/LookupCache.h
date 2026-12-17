@@ -279,10 +279,11 @@ struct GuestToHostMap {
     return BlockList.erase(Address) != 0;
   }
 
-  /// Returns true if there was translated code in the range.
-  bool InvalidateRange(uint64_t Start, uint64_t Length, bool ReclaimRetiredFastL3 = false) {
+  /// Returns invalidated entrypoints and whether there was translated code in the range.
+  FEXCore::Context::CodeRangeInvalidationResult InvalidateRange(uint64_t Start, uint64_t Length, bool ReclaimRetiredFastL3 = false) {
+    FEXCore::Context::CodeRangeInvalidationResult Result {};
     if (Length == 0 && !ReclaimRetiredFastL3) {
-      return false;
+      return Result;
     }
 
     auto lk = AcquireWriteLock();
@@ -290,13 +291,25 @@ struct GuestToHostMap {
       RetiredFastL3Storage.clear();
     }
     if (Length == 0) {
-      return false;
+      return Result;
     }
-    return detail::InvalidatePageMapRange(CodePages, Start, Length, [&](const auto& Entrypoints) {
+    Result.FoundCode = detail::InvalidatePageMapRange(CodePages, Start, Length, [&](const auto& Entrypoints) {
+      ++Result.InvalidatedPageCount;
       for (const auto& Entry : Entrypoints) {
         Erase(Entry, lk);
+        if (!Result.Overflowed) {
+          auto Span = Result.InvalidatedEntries.span();
+          if (std::find(Span.begin(), Span.end(), Entry) == Span.end()) {
+            if (Result.InvalidatedEntries.size() < FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit) {
+              Result.InvalidatedEntries.push_back(Entry);
+            } else {
+              Result.Overflowed = true;
+            }
+          }
+        }
       }
     });
+    return Result;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -516,6 +529,7 @@ public:
           if (BlockPointers[PageOffset].GuestCode == Address) {
             L1Entry.GuestCode = Address;
             L1Entry.HostCode = BlockPointers[PageOffset].HostCode;
+            MarkTouchedCodePage(Address >> 12);
             HostPtr = L1Entry.HostCode;
           }
         }
@@ -524,14 +538,10 @@ public:
       if (!HostPtr) {
         // Try L3 via flat open-addressed FastL3Table to avoid BlockList hash-node chasing on misses/populates.
         if (const uintptr_t FastHost = Shared->FindHostCodeFast(Address, lk)) {
-          const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
-          if (Address != 0 && Known.GuestCode == Address && Known.HostCode == FastHost) [[likely]] {
-            AddL1Entry(Address, FastHost);
-            if (!DisableL2Cache()) [[unlikely]] {
-              CacheL2MappingSlow(Address, FastHost, lk);
-            }
-          } else {
-            FindBlockColdPopulateSlow(Address, lk);
+          AddL1Entry(Address, FastHost);
+          MarkTouchedCodePage(Address >> 12);
+          if (!DisableL2Cache() && Address != 0) [[unlikely]] {
+            CacheL2MappingSlow(Address, FastHost, lk);
           }
           HostPtr = FastHost;
         }
@@ -586,14 +596,14 @@ public:
   void AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk) {
     const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
 
-    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
-    if (Known.GuestCode == Address) {
-      Known = {};
+    MarkTouchedCodePage(Address >> 12);
+    for (const auto CodePage : CodePages) {
+      MarkTouchedCodePage(CodePage >> 12);
     }
 
-    // There is no need to update L1 or L2, they will get updated on first lookup
-    // However, adding to L1 here increases performance
-    CacheBlockMapping(Address, Entry, true, lk);
+    // There is no need to update L2, it will get updated on first lookup.
+    // However, adding to L1 here increases performance.
+    AddL1Entry(Address, Entry.HostCode);
   }
 
   void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode) {
@@ -601,13 +611,8 @@ public:
     AddBlockMapping(Address, CodePages, HostCode, lk);
   }
 
-  // Invalidates L1/L2 for a given guest block
-  void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
-    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
-    if (Known.GuestCode == Address) {
-      Known = {};
-    }
-
+  // Invalidates L1/L2 for a given guest block without taking Shared->Lock (caller holds CodeInvalidationMutex uniquely).
+  void InvalidateCacheNoLock(uint64_t Address) {
     // Do L1
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (L1Entry.GuestCode == Address) {
@@ -637,18 +642,52 @@ public:
     }
   }
 
-  // Invalidates all L1/L2 entries for all guest block that intersect the given range
-  bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
-    if (Length == 0) {
+  // Invalidates L1/L2 for a given guest block
+  void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken&) {
+    InvalidateCacheNoLock(Address);
+  }
+
+  // Invalidates all L1/L2 entries for guest blocks in the invalidated range without taking Shared->Lock.
+  // Caller must hold unique CodeInvalidationMutex. Returns true if CallRetStack should be flushed.
+  bool InvalidateCacheRangeNoLock(uint64_t Start, uint64_t Length, const FEXCore::Context::CodeRangeInvalidationResult& Result) {
+    if (Length == 0 || !Result.FoundCode || !TouchedAnyCode) {
       return false;
     }
 
-    auto lk = Shared->AcquireWriteLock();
-    return detail::InvalidatePageMapRange(CachedCodePages, Start, Length, [&](const auto& Entries) {
-      for (const auto& Entry : Entries) {
-        InvalidateCache(Entry, lk);
+    if (Result.Overflowed) {
+      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+      if (!DisableL2Cache()) {
+        FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+                                            VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+        AllocateOffset = 0;
       }
-    });
+      return true;
+    }
+
+    bool NeedsCallRetFlush = false;
+    for (const uint64_t Entry : Result.InvalidatedEntries.span()) {
+      InvalidateCacheNoLock(Entry);
+      NeedsCallRetFlush |= HasTouchedCodePage(Entry >> 12);
+    }
+
+    if (!NeedsCallRetFlush) {
+      const uint64_t StartPage = Start >> 12;
+      const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
+      const uint64_t EndPage = Last >> 12;
+      const uint64_t PageCount = EndPage - StartPage + 1;
+      if (PageCount <= 64) {
+        for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
+          if (HasTouchedCodePage(Page)) {
+            NeedsCallRetFlush = true;
+            break;
+          }
+        }
+      } else {
+        NeedsCallRetFlush = true;
+      }
+    }
+
+    return NeedsCallRetFlush;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -773,27 +812,6 @@ private:
   }
 
   __attribute__((noinline)) void
-  FindBlockColdPopulateSlow(uint64_t Address, const LookupCacheReadLockToken& lk) {
-    if (const auto* Entry = Shared->FindBlock(Address, lk)) [[likely]] {
-      CacheBlockMapping(Address, *Entry, false, lk);
-    }
-  }
-
-  __attribute__((noinline)) void
-  EnsureCachedCodePagesSlow(uint64_t Address, const GuestToHostMap::BlockEntry& Entry) {
-    for (const auto& CodePage : Entry.CodePages) {
-      const uint64_t Page = CodePage >> 12;
-      auto PageIt = CachedCodePages.find(Page);
-      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
-        CachedCodePages[Page].insert(Address);
-      }
-    }
-    if (Address != 0) {
-      KnownCachedBlocks[KnownBlockIndex(Address)] = {Address, Entry.HostCode};
-    }
-  }
-
-  __attribute__((noinline)) void
   CacheL2MappingSlow(uint64_t FullAddress, uintptr_t HostCode, const LookupCacheBaseLockToken& lk) {
     // Do ful map
     uint64_t Address = FullAddress & (VirtualMemSize - 1);
@@ -836,17 +854,28 @@ private:
     L1Entry.HostCode = HostCode;
   }
 
-  void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
-    const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
-    if (Address == 0 || Known.GuestCode != Address || Known.HostCode != Entry.HostCode) [[unlikely]] {
-      EnsureCachedCodePagesSlow(Address, Entry);
+  static size_t TouchedPageBit(uint64_t PageNum) {
+    return static_cast<size_t>((PageNum ^ (PageNum >> 14)) & (TOUCHED_BLOOM_BITS - 1));
+  }
+
+  void MarkTouchedCodePage(uint64_t PageNum) {
+    const size_t Bit = TouchedPageBit(PageNum);
+    TouchedCodePageBloom[Bit >> 6] |= (1ULL << (Bit & 63));
+    TouchedAnyCode = true;
+  }
+
+  bool HasTouchedCodePage(uint64_t PageNum) const {
+    if (!TouchedAnyCode) {
+      return false;
     }
+    const size_t Bit = TouchedPageBit(PageNum);
+    return (TouchedCodePageBloom[Bit >> 6] & (1ULL << (Bit & 63))) != 0;
+  }
 
-    // Do L1
-    AddL1Entry(Address, Entry.HostCode);
-
-    if (!DisableL2Cache() && !L1Only) [[unlikely]] {
-      CacheL2MappingSlow(Address, Entry.HostCode, lk);
+  void ClearTouchedCodePages() {
+    if (TouchedAnyCode) {
+      std::memset(TouchedCodePageBloom, 0, sizeof(TouchedCodePageBloom));
+      TouchedAnyCode = false;
     }
   }
 
@@ -903,20 +932,10 @@ private:
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 
-  struct KnownBlockEntry {
-    uint64_t GuestCode;
-    uintptr_t HostCode;
-  };
-  constexpr static size_t KNOWN_CACHED_BLOCKS_ENTRIES = 1024; // Must be a power of 2
-  static size_t KnownBlockIndex(uint64_t Address) {
-    const uint64_t Mixed = (Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL;
-    return static_cast<size_t>(Mixed >> 54);
-  }
-  static_assert((1ULL << (64 - 54)) == KNOWN_CACHED_BLOCKS_ENTRIES);
-
-  // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
-  fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
-  KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
+  constexpr static size_t TOUCHED_BLOOM_WORDS = 256;
+  constexpr static size_t TOUCHED_BLOOM_BITS = TOUCHED_BLOOM_WORDS * 64;
+  bool TouchedAnyCode {false};
+  uint64_t TouchedCodePageBloom[TOUCHED_BLOOM_WORDS] {};
 
 public:
   // Cold scratch buffer placed after hot lookup members so fast lookups stay in L1 cache lines.

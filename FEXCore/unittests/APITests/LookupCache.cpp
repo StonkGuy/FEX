@@ -103,14 +103,31 @@ struct LookupCacheTestFixture {
 
   // Add a mapping and populate both L1 and L2 (by triggering an L1 collision then looking up through L3).
   void InsertAndCacheInL1L2(uint64_t GuestAddress, std::span<const uint64_t> CodePages, uintptr_t HostAddress) {
-    Cache()->AddBlockMapping(Thread, GuestAddress, CodePages, reinterpret_cast<void*>(HostAddress));
+    {
+      auto wlk = Cache()->AcquireWriteLock(Thread);
+      const std::array<uint64_t, 1> EntryPoints {GuestAddress};
+      for (const uint64_t Page : CodePages) {
+        Cache()->AddBlockExecutableRange(EntryPoints, Page, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+      }
+      Cache()->AddBlockMapping(GuestAddress, CodePages, reinterpret_cast<void*>(HostAddress), wlk);
+    }
     // Evict GuestAddress from L1 using an address aliasing to the same (Addr ^ (Addr >> 13)) & Mask slot across all L1 sizes.
     const uint64_t CollidingAddress = GuestAddress ^ (1ULL << 33);
     const std::array<uint64_t, 1> CollidingPages {CollidingAddress & ~0xFFFULL};
-    Cache()->AddBlockMapping(Thread, CollidingAddress, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+    {
+      auto wlk = Cache()->AcquireWriteLock(Thread);
+      const std::array<uint64_t, 1> CollidingEntries {CollidingAddress};
+      Cache()->AddBlockExecutableRange(CollidingEntries, CollidingPages[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+      Cache()->AddBlockMapping(CollidingAddress, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL), wlk);
+    }
     REQUIRE(Cache()->FindBlock(Thread, GuestAddress) == HostAddress);
     REQUIRE(HasL1Entry(GuestAddress, HostAddress));
     REQUIRE(HasL2Entry(GuestAddress, HostAddress));
+  }
+
+  bool InvalidateSharedAndThreadCache(uint64_t Start, uint64_t Length) {
+    const auto Res = Cache()->Shared->InvalidateRange(Start, Length, /*ReclaimRetiredFastL3=*/true);
+    return Cache()->InvalidateCacheRangeNoLock(Start, Length, Res);
   }
 
   FEXCore::SignalDelegator SignalDelegator {};
@@ -127,8 +144,8 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange len
   InsertAndCacheInL1L2(0x10080ULL, PageTen, 0x110080ULL);
 
   // Length == 0 must be a no-op even when Start == 0 (regression guard for (0 + 0 - 1) >> 12 wrap).
-  CHECK_FALSE(Cache()->InvalidateCacheRange(0, 0));
-  CHECK_FALSE(Cache()->InvalidateCacheRange(0x10000ULL, 0));
+  CHECK_FALSE(InvalidateSharedAndThreadCache(0, 0));
+  CHECK_FALSE(InvalidateSharedAndThreadCache(0x10000ULL, 0));
   CHECK(HasL1Entry(0x0100ULL, 0x100100ULL));
   CHECK(HasL2Entry(0x0100ULL, 0x100100ULL));
   CHECK(HasL1Entry(0x10080ULL, 0x110080ULL));
@@ -151,10 +168,10 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange sma
   InsertAndCacheInL1L2(0x60060ULL, PMulti, 0x260000ULL);
 
   // Disjoint small range: misses without invalidating anything.
-  CHECK_FALSE(Cache()->InvalidateCacheRange(0x70000ULL, 0x2000ULL));
+  CHECK_FALSE(InvalidateSharedAndThreadCache(0x70000ULL, 0x2000ULL));
 
-  // Small range (PageCount = 2 <= CachedCodePages.size()): point-lookup path.
-  CHECK(Cache()->InvalidateCacheRange(0x20000ULL, 0x2000ULL));
+  // Small range: point-lookup path in Shared->CodePages.
+  CHECK(InvalidateSharedAndThreadCache(0x20000ULL, 0x2000ULL));
   CHECK_FALSE(HasL1Entry(0x20020ULL));
   CHECK_FALSE(HasL2Entry(0x20020ULL));
   CHECK_FALSE(HasL1Entry(0x21030ULL));
@@ -165,10 +182,10 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange sma
   CHECK(HasL2Entry(0x60060ULL, 0x260000ULL));
 
   // Re-invalidating the already-erased range must return false.
-  CHECK_FALSE(Cache()->InvalidateCacheRange(0x20000ULL, 0x2000ULL));
+  CHECK_FALSE(InvalidateSharedAndThreadCache(0x20000ULL, 0x2000ULL));
 
   // Invalidating only the second page of a multi-page block invalidates the block in L1/L2.
-  CHECK(Cache()->InvalidateCacheRange(0x61000ULL, 0x1000ULL));
+  CHECK(InvalidateSharedAndThreadCache(0x61000ULL, 0x1000ULL));
   CHECK_FALSE(HasL1Entry(0x60060ULL));
   CHECK_FALSE(HasL2Entry(0x60060ULL));
 }
@@ -184,21 +201,21 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange hug
   InsertAndCacheInL1L2(0x50050ULL, P5, 0x350000ULL);
   InsertAndCacheInL1L2(TopAddr, PTop, 0x390000ULL);
 
-  // PageCount = 64 > CachedCodePages.size(): scan path.
-  CHECK(Cache()->InvalidateCacheRange(0x00000ULL, 0x40000ULL));
+  // Large range scan path.
+  CHECK(InvalidateSharedAndThreadCache(0x00000ULL, 0x40000ULL));
   CHECK_FALSE(HasL1Entry(0x10010ULL));
   CHECK_FALSE(HasL2Entry(0x10010ULL));
   CHECK(HasL2Entry(0x50050ULL, 0x350000ULL));
   CHECK(HasL2Entry(TopAddr, 0x390000ULL));
 
   // Overflowing Start + Length at top of 64-bit space must clamp cleanly.
-  CHECK(Cache()->InvalidateCacheRange(TopPage, 0x2000ULL));
+  CHECK(InvalidateSharedAndThreadCache(TopPage, 0x2000ULL));
   CHECK_FALSE(HasL1Entry(TopAddr));
   CHECK_FALSE(HasL2Entry(TopAddr));
   CHECK(HasL2Entry(0x50050ULL, 0x350000ULL));
 
   // Huge overflowing range spanning UINT64_MAX.
-  CHECK(Cache()->InvalidateCacheRange(0x40000ULL, UINT64_MAX));
+  CHECK(InvalidateSharedAndThreadCache(0x40000ULL, UINT64_MAX));
   CHECK_FALSE(HasL1Entry(0x50050ULL));
   CHECK_FALSE(HasL2Entry(0x50050ULL));
 }
@@ -316,7 +333,14 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - L1Index hash avoids 8KiB
   CHECK(Cache()->L1Index(BaseGuest) == Cache()->L1Index(BaseGuest ^ (1ULL << 33)));
 
   // Range invalidation clears the matching L1 entries via L1Index.
-  CHECK(Cache()->InvalidateCacheRange(BaseGuest, 0x2000ULL * 4));
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    for (size_t i = 0; i < 4; ++i) {
+      const uint64_t Guest = BaseGuest + i * 0x2000ULL;
+      Cache()->AddBlockExecutableRange(std::array {Guest}, Guest & ~0xFFFULL, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    }
+  }
+  CHECK(InvalidateSharedAndThreadCache(BaseGuest, 0x2000ULL * 4));
   for (size_t i = 0; i < 4; ++i) {
     CHECK_FALSE(HasL1Entry(BaseGuest + i * 0x2000ULL));
   }
@@ -343,13 +367,13 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   }
   REQUIRE_FALSE(HasL1Entry(GuestAddr));
 
-  // First L3 lookup populates L1/L2 and CachedCodePages.
+  // First L3 lookup populates L1/L2 and TouchedCodePageBloom.
   CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
   CHECK(HasL1Entry(GuestAddr, HostAddr));
   CHECK(HasL2Entry(GuestAddr, HostAddr));
   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
 
-  // Evict from L1 with a colliding entry (keeping CachedCodePages populated), then re-hit via L3.
+  // Evict from L1 with a colliding entry, then re-hit via L3.
   const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 33);
   const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
@@ -358,9 +382,16 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast 
   CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
   CHECK(HasL1Entry(GuestAddr, HostAddr));
 
-  // Invalidate L1/L2 and Shared L3; LookupExistingBlockFast must miss again.
-  CHECK(Cache()->InvalidateCacheRange(0x90000ULL, 0x1000ULL));
-  CHECK(Cache()->Shared->InvalidateRange(0x90000ULL, 0x1000ULL));
+  // Verify LookupExistingBlockFast still serves L3 hits when ThreadStats is non-null.
+  FEXCore::SHMStats::ThreadStats Stats {};
+  Thread->ThreadStats = &Stats;
+  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
+  CHECK(Stats.AccumulatedCacheMissCount == 1);
+  Thread->ThreadStats = nullptr;
+
+  // Invalidate Shared L3 and L1/L2; LookupExistingBlockFast must miss again.
+  CHECK(InvalidateSharedAndThreadCache(0x90000ULL, 0x1000ULL));
   CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == 0);
 }
 
@@ -403,7 +434,7 @@ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit t
   FEXCore::Config::Shutdown();
 }
 
-TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter preserves invalidation across re-adds and clears") {
+TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom invalidation, overflow, and clears") {
   constexpr uint64_t GuestAddr = 0x10020ULL;
   constexpr uintptr_t HostAddr1 = 0x11110000ULL;
   constexpr uintptr_t HostAddr2 = 0x22220000ULL;
@@ -412,38 +443,60 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter
   const std::array<uint64_t, 2> Pages2 {0x10000ULL, 0x11000ULL};
   const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
 
-  Cache()->AddBlockMapping(Thread, GuestAddr, Pages1, reinterpret_cast<void*>(HostAddr1));
+  auto* OtherThread = CTX->CreateThread(nullptr);
+  REQUIRE(OtherThread != nullptr);
 
-  // (a) Evict from L1, re-fetch from L2/L3 so KnownCachedBlocks hits, then verify InvalidateCacheRange still invalidates.
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages1[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockMapping(GuestAddr, Pages1, reinterpret_cast<void*>(HostAddr1), wlk);
+  }
+
+  // (a) Untouched thread skips CallRet flush even when Shared had code; touched thread flushes L1/L2 and returns true.
   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr1));
   CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
   CHECK(HasL1Entry(GuestAddr, HostAddr1));
-  CHECK(Cache()->InvalidateCacheRange(0x10000ULL, 0x1000ULL));
+  const auto ResA = Cache()->Shared->InvalidateRange(0x10000ULL, 0x1000ULL);
+  CHECK(ResA.FoundCode);
+  CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x10000ULL, 0x1000ULL, ResA));
+  CHECK(Cache()->InvalidateCacheRangeNoLock(0x10000ULL, 0x1000ULL, ResA));
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
-  CHECK_FALSE(Cache()->InvalidateCacheRange(0x10000ULL, 0x1000ULL));
+  CHECK_FALSE(InvalidateSharedAndThreadCache(0x10000ULL, 0x1000ULL));
 
-  // Re-fetch populates KnownCachedBlocks for {GuestAddr, HostAddr1} again.
+  // (b1) Multi-page block spanning Pages2 is invalidated when only the second page is invalidated.
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[1], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockMapping(GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr1), wlk);
+  }
   CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
-  REQUIRE(HasL1Entry(GuestAddr, HostAddr1));
-
-  // (b1) Re-add with unchanged HostAddr1 spanning an extra page: exercises AddBlockMapping's explicit Known reset.
-  Cache()->AddBlockMapping(Thread, GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr1));
-  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+  CHECK(InvalidateSharedAndThreadCache(0x11000ULL, 0x1000ULL));
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
 
-  // (b2) Populate KnownCachedBlocks for {GuestAddr, HostAddr1} then replace with new HostAddr2 spanning Pages2.
-  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
-  Cache()->AddBlockMapping(Thread, GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2));
-  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+  // (b2) Replacing HostAddr1 with HostAddr2 and re-invalidating via second page clears L1/L2.
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[1], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockMapping(GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2), wlk);
+  }
+  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
+  CHECK(InvalidateSharedAndThreadCache(0x11000ULL, 0x1000ULL));
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
 
-  // (c) Repopulate KnownCachedBlocks before ClearThreadLocalCaches so the memset clear is non-vacuously tested.
+  // (c) ClearThreadLocalCaches resets TouchedCodePageBloom, and re-warming works cleanly.
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[1], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockMapping(GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2), wlk);
+  }
   REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
-  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
   {
     auto lk = Cache()->AcquireWriteLock();
     Cache()->ClearThreadLocalCaches(lk);
@@ -451,11 +504,34 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter
   REQUIRE_FALSE(HasL1Entry(GuestAddr));
   CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
   CHECK(HasL1Entry(GuestAddr, HostAddr2));
-  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+  CHECK(InvalidateSharedAndThreadCache(0x11000ULL, 0x1000ULL));
   CHECK_FALSE(HasL1Entry(GuestAddr));
   CHECK_FALSE(HasL2Entry(GuestAddr));
 
-  // (d) Warm FastL3Table + KnownCachedBlocks hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
+  // (d) Overflow invalidation (> 64 entries) clears L1/L2 via VirtualDontNeed on touched thread and skips untouched thread.
+  constexpr size_t OverflowCount = FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit + 16;
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    for (size_t i = 0; i < OverflowCount; ++i) {
+      const uint64_t G = 0x200000ULL + i * 0x20ULL;
+      const std::array<uint64_t, 1> P {0x200000ULL};
+      Cache()->AddBlockExecutableRange(std::array {G}, P[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+      Cache()->AddBlockMapping(G, P, reinterpret_cast<void*>(0x44440000ULL + i * 0x20ULL), wlk);
+    }
+  }
+  const auto ResOverflow = Cache()->Shared->InvalidateRange(0x200000ULL, 0x1000ULL);
+  CHECK(ResOverflow.FoundCode);
+  CHECK(ResOverflow.Overflowed);
+  CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
+  CHECK(Cache()->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
+  CHECK_FALSE(HasL1Entry(0x200000ULL));
+
+  // (e) Warm FastL3Table hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockMapping(GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2), wlk);
+  }
   REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
   REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
   REQUIRE(HasL2Entry(GuestAddr, HostAddr2));
@@ -471,6 +547,8 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter
   CHECK(HasL1Entry(GuestAddr, HostAddr2));
   CHECK(HasL2Entry(GuestAddr, HostAddr2));
   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+
+  CTX->DestroyThread(OtherThread);
 }
 
 TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, replace, backshift erase, sentinels, and clear") {
@@ -611,9 +689,13 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, r
   // and stale non-zero HostCode. FindBlock(Thread, 0) must still return ZeroHost, never StaleHost.
   constexpr uint64_t L1ZeroCollidingGuest = 1ULL << 33;
   const std::array<uint64_t, 1> L1ZeroCollidingPages {L1ZeroCollidingGuest};
-  Cache()->AddBlockMapping(Thread, L1ZeroCollidingGuest, L1ZeroCollidingPages, reinterpret_cast<void*>(0xBAD00000ULL));
+  {
+    auto wlk = Cache()->AcquireWriteLock(Thread);
+    Cache()->AddBlockExecutableRange(std::array {L1ZeroCollidingGuest}, L1ZeroCollidingPages[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+    Cache()->AddBlockMapping(L1ZeroCollidingGuest, L1ZeroCollidingPages, reinterpret_cast<void*>(0xBAD00000ULL), wlk);
+  }
   REQUIRE(HasL1Entry(L1ZeroCollidingGuest, 0xBAD00000ULL));
-  CHECK(Cache()->InvalidateCacheRange(L1ZeroCollidingGuest, 0x1000ULL));
+  CHECK(InvalidateSharedAndThreadCache(L1ZeroCollidingGuest, 0x1000ULL));
   CHECK(Cache()->FindBlock(Thread, SentinelZero) == ZeroHost);
 
   // Replace existing mapping in-place; replacing with nullptr removes from FastL3Table.
@@ -679,7 +761,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, r
 
 TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - hot fields precede DiskCacheHitScratch and InvalidatePageMapRange threshold") {
   CHECK(reinterpret_cast<uintptr_t>(&Cache()->Shared) == reinterpret_cast<uintptr_t>(Cache()));
-  CHECK(reinterpret_cast<uintptr_t>(&Cache()->DiskCacheHitScratch) >= reinterpret_cast<uintptr_t>(Cache()) + 16384);
+  CHECK(reinterpret_cast<uintptr_t>(&Cache()->DiskCacheHitScratch) >= reinterpret_cast<uintptr_t>(Cache()) + 2048);
 
   std::unordered_map<uint64_t, std::vector<uint64_t>> PageMap;
   for (uint64_t p = 100; p < 120; ++p) {

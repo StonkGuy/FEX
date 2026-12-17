@@ -52,6 +52,7 @@ $end_info$
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/SHMStats.h>
+#include <FEXCore/Utils/SmallInlineVector.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/set.h>
@@ -874,97 +875,6 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
-template<typename T, size_t InlineCap>
-class SmallInlineVector {
-public:
-  SmallInlineVector() = default;
-  SmallInlineVector(const SmallInlineVector&) = delete;
-  SmallInlineVector& operator=(const SmallInlineVector&) = delete;
-
-  void reserve(size_t NewCap) {
-    if (NewCap > InlineCap) {
-      if (!Spilled) {
-        SpillToHeap(NewCap);
-      } else {
-        Heap.reserve(NewCap);
-      }
-    }
-  }
-
-  void push_back(const T& Val) {
-    if (Spilled) {
-      Heap.push_back(Val);
-      return;
-    }
-    if (Count < InlineCap) {
-      Inline[Count++] = Val;
-      return;
-    }
-    SpillToHeap(InlineCap * 2);
-    Heap.push_back(Val);
-  }
-
-  template<typename It>
-  void assign_range(It Begin, It End) {
-    const size_t N = static_cast<size_t>(std::distance(Begin, End));
-    if (N <= InlineCap && !Spilled) {
-      std::copy(Begin, End, Inline.data());
-      Count = N;
-      return;
-    }
-    if (!Spilled) {
-      Spilled = true;
-      Count = 0;
-    }
-    Heap.assign(Begin, End);
-  }
-
-  bool empty() const {
-    return Spilled ? Heap.empty() : Count == 0;
-  }
-
-  size_t size() const {
-    return Spilled ? Heap.size() : Count;
-  }
-
-  T* data() {
-    return Spilled ? Heap.data() : Inline.data();
-  }
-
-  const T* data() const {
-    return Spilled ? Heap.data() : Inline.data();
-  }
-
-  operator std::span<const T>() const {
-    return {data(), size()};
-  }
-
-  operator std::span<T>() {
-    return {data(), size()};
-  }
-
-  std::span<const T> span() const {
-    return {data(), size()};
-  }
-
-  std::span<T> span() {
-    return {data(), size()};
-  }
-
-private:
-  void SpillToHeap(size_t ReserveCap) {
-    Heap.reserve(ReserveCap);
-    Heap.insert(Heap.end(), Inline.data(), Inline.data() + Count);
-    Spilled = true;
-    Count = 0;
-  }
-
-  std::array<T, InlineCap> Inline {};
-  fextl::vector<T> Heap {};
-  size_t Count {0};
-  bool Spilled {false};
-};
-
 static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* SyscallHandler, FEXCore::Core::InternalThreadState* Thread,
                                            std::span<uint64_t> UnregisteredPages) {
   if (UnregisteredPages.empty()) {
@@ -1112,11 +1022,7 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
         ColdFlags = COLD_DO_LOOKUP;
       } else if (Host != 0) {
         auto* Cache = ReloadThread->LookupCache.get();
-        const auto& Known = Cache->KnownCachedBlocks[LookupCache::KnownBlockIndex(GuestRIP)];
-        if (Known.GuestCode != GuestRIP || Known.HostCode != Host) {
-          Host = 0;
-          ColdFlags = COLD_DO_LOOKUP;
-        } else if (Cache->DynamicL1Cache() && ((Cache->L2L3CacheHits + 1) & 0x3FF) == 0) {
+        if (Cache->DynamicL1Cache() && ((Cache->L2L3CacheHits + 1) & 0x3FF) == 0) {
           Host = 0;
           ColdFlags = COLD_DO_LOOKUP;
         } else {
@@ -1138,6 +1044,7 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
             auto& L1Entry = reinterpret_cast<LookupCache::LookupCacheEntry*>(Cache->L1Pointer)[Cache->L1Index(GuestRIP)];
             L1Entry.GuestCode = GuestRIP;
             L1Entry.HostCode = Host;
+            Cache->MarkTouchedCodePage(GuestRIP >> 12);
             if (Cache->DynamicL1Cache()) {
               ++Cache->L2L3CacheHits;
             }
@@ -1408,42 +1315,72 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   return (uintptr_t)CodePtr;
 }
 
-bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
+FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
 
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
   std::scoped_lock lk {CodeBufferListLock};
-  bool Found = false;
+  FEXCore::Context::CodeRangeInvalidationResult Combined {};
   auto it = CodeBufferList.begin();
   while (it != CodeBufferList.end()) {
     if (auto Strong = it->lock()) {
-      Found |= Strong->LookupCache->InvalidateRange(Start, Length, /*ReclaimRetiredFastL3=*/true);
+      auto Sub = Strong->LookupCache->InvalidateRange(Start, Length, /*ReclaimRetiredFastL3=*/true);
+      if (Sub.FoundCode) {
+        Combined.FoundCode = true;
+        Combined.InvalidatedPageCount += Sub.InvalidatedPageCount;
+        if (Sub.Overflowed) {
+          Combined.Overflowed = true;
+        } else if (!Combined.Overflowed) {
+          for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
+            auto Span = Combined.InvalidatedEntries.span();
+            if (std::find(Span.begin(), Span.end(), Entry) == Span.end()) {
+              if (Combined.InvalidatedEntries.size() < FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit) {
+                Combined.InvalidatedEntries.push_back(Entry);
+              } else {
+                Combined.Overflowed = true;
+                break;
+              }
+            }
+          }
+        }
+      }
       it++;
     } else {
       it = CodeBufferList.erase(it);
     }
   }
-  return Found;
+  return Combined;
 }
 
-void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeMayBeCached) {
+void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length,
+                                                  const FEXCore::Context::CodeRangeInvalidationResult& Result) {
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 
   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
   Thread->FrontendDecoder->ResetExecutableRangeCache();
 
-  if (!CodeMayBeCached) {
+  if (!Result.FoundCode) {
     return; // nothing translated in the range, so no lookup cache refers to it
   }
 
-  if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
-    FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCallRetFlushCount, 1);
+  if (Thread->LookupCache->InvalidateCacheRangeNoLock(Start, Length, Result)) {
+    if (Thread->CallRetStackBase) {
+      FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCallRetFlushCount, 1);
 
-    // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+      // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+      Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    }
   }
+}
+
+void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length,
+                                                  bool CodeMayBeCached) {
+  FEXCore::Context::CodeRangeInvalidationResult Result {};
+  Result.FoundCode = CodeMayBeCached;
+  Result.Overflowed = CodeMayBeCached;
+  InvalidateThreadCachedCodeRange(Thread, Start, Length, Result);
 }
 
 void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {

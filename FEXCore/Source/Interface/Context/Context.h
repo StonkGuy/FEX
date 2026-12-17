@@ -226,8 +226,10 @@ public:
   void InvalidateExecutableRangeCaches() override {
     ExecutableRangeEpoch.fetch_add(1, std::memory_order_acq_rel);
   }
-  bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+  CodeRangeInvalidationResult InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
   std::atomic<uint64_t> ExecutableRangeEpoch {};
+  void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length,
+                                       const CodeRangeInvalidationResult& Result) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeMayBeCached) override;
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;

@@ -282,10 +282,10 @@ public:
     // Thread object isn't valid very early in frontend's initialization.
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
-    const bool HadCode = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
-    if (HadCode) {
+    const auto InvalResult = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    if (InvalResult.FoundCode) {
       for (auto& Thread : Threads) {
-        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, InvalResult);
       }
     } else {
       // No code buffer had translated code in the range, so no thread's lookup cache can refer to it. Do not visit
@@ -304,9 +304,10 @@ public:
     // Thread object isn't valid very early in frontend's initialization.
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
-    if (CTX->InvalidateCodeBuffersCodeRange(Start, Length)) {
+    const auto InvalResult = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    if (InvalResult.FoundCode) {
       for (auto& Thread : Threads) {
-        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, InvalResult);
       }
     } else {
       CTX->InvalidateExecutableRangeCaches();
@@ -319,10 +320,10 @@ public:
   // Caller must hold ThreadCreationMutex and CTX->GetCodeInvalidationMutex() (unique) across the operation.
   void InvalidateGuestCodeRangeLocked(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length) {
     InvalidationStats Stats(CallingThread);
-    const bool HadCode = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
-    if (HadCode) {
+    const auto InvalResult = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    if (InvalResult.FoundCode) {
       for (auto& Thread : Threads) {
-        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, InvalResult);
       }
     } else {
       CTX->InvalidateExecutableRangeCaches();

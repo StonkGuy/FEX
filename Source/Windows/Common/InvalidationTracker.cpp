@@ -332,9 +332,13 @@ void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t 
 
 void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
-  CTX.InvalidateCodeBuffersCodeRange(Address, Size);
-  for (auto Thread : Threads) {
-    CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
+  const auto InvalResult = CTX.InvalidateCodeBuffersCodeRange(Address, Size);
+  if (InvalResult.FoundCode) {
+    for (auto Thread : Threads) {
+      CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size, InvalResult);
+    }
+  } else {
+    CTX.InvalidateExecutableRangeCaches();
   }
 }
 

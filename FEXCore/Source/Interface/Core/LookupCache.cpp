@@ -103,9 +103,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // Clear L1 and L2 by clearing the full cache.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
 
-  // TODO: Rename this member to avoid confusion with code caching
-  CachedCodePages.clear();
-  std::memset(KnownCachedBlocks, 0, sizeof(KnownCachedBlocks));
+  ClearTouchedCodePages();
   AllocateOffset = 0;
 }
 

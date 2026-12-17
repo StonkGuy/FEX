@@ -9,6 +9,7 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/IntervalList.h>
+#include <FEXCore/Utils/SmallInlineVector.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
@@ -45,6 +46,18 @@ using CodeRangeInvalidationFn = std::function<void(uint64_t start, uint64_t Leng
 using CustomIREntrypointHandler = std::function<void(uintptr_t Entrypoint, IR::IREmitter*)>;
 
 using ExitHandler = std::function<void(Core::InternalThreadState* Thread)>;
+
+struct CodeRangeInvalidationResult {
+  static constexpr size_t InlineEntryLimit = 64;
+  FEXCore::SmallInlineVector<uint64_t, InlineEntryLimit> InvalidatedEntries;
+  uint64_t InvalidatedPageCount {};
+  bool FoundCode {false};
+  bool Overflowed {false};
+
+  explicit operator bool() const {
+    return FoundCode;
+  }
+};
 
 class Context {
 public:
@@ -144,9 +157,12 @@ public:
   /// thread). Cheaper than visiting every thread: it only bumps an epoch that the threads compare when they next decode.
   FEX_DEFAULT_VISIBILITY virtual void InvalidateExecutableRangeCaches() = 0;
 
-  /// Drops translated code in the range from every code buffer. Returns true if any translated code was found there; when
-  /// it returns false no thread's lookup caches can refer to the range either (see InvalidateThreadCachedCodeRange).
-  FEX_DEFAULT_VISIBILITY virtual bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+  /// Drops translated code in the range from every code buffer. Returns the invalidated block entrypoints (up to
+  /// InlineEntryLimit before setting Overflowed) and whether any translated code was found; when FoundCode is false no
+  /// thread's lookup caches can refer to the range either (see InvalidateThreadCachedCodeRange).
+  FEX_DEFAULT_VISIBILITY virtual CodeRangeInvalidationResult InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+  FEX_DEFAULT_VISIBILITY virtual void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start,
+                                                                      uint64_t Length, const CodeRangeInvalidationResult& Result) = 0;
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeMayBeCached = true) = 0;
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
