@@ -1249,12 +1249,4 @@ VMATracking::SHMDeleteResult SyscallHandler::TrackShmdt(FEXCore::Core::InternalT
                                      &DeferredDeletions);
 }
 
-void SyscallHandler::TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice) {
-  Size = FEXCore::AlignUp(Size, FEXCore::Utils::FEX_PAGE_SIZE);
-  {
-    auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
-    // TODO
-  }
-}
-
 } // namespace FEX::HLE

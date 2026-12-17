@@ -629,13 +629,13 @@ static bool IsProcMapsPath(const char* Path) {
 }
 
 int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) {
-  auto Creator = FDReadCreators.end();
-  if (pathname) {
-    Creator = FDReadCreators.find(pathname);
+  if (!pathname || (strncmp(pathname, "/proc/", 6) != 0 && strncmp(pathname, "/sys/", 5) != 0)) {
+    return -1;
   }
 
+  auto Creator = FDReadCreators.find(pathname);
   if (Creator == FDReadCreators.end()) {
-    if (pathname && IsProcMapsPath(pathname)) {
+    if (IsProcMapsPath(pathname)) {
       return ProcMaps(CTX, AT_FDCWD, pathname, flags, mode);
     }
     return -1;

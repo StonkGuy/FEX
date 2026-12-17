@@ -276,7 +276,6 @@ public:
   void FlushDeferredVMAResources(FEXCore::Core::InternalThreadState* Thread,
                                  fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
-  void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
 
   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {

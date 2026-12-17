@@ -581,15 +581,8 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
   return EmulatedFDPathResult {RootFSFD, &SubPath[1]};
 }
 
-///< Returns true if the pathname is self and symlink flags are set NOFOLLOW.
-bool FileManager::IsSelfNoFollow(const char* Pathname, int flags) const {
-  const bool Follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-  if (Follow) {
-    // If we are following the self symlink then we don't care about this.
-    return false;
-  }
-
-  if (!Pathname) {
+static bool IsProcSelfExe(const char* Pathname, uint32_t CurrentPID) {
+  if (!Pathname || strncmp(Pathname, "/proc/", 6) != 0) {
     return false;
   }
 
@@ -599,15 +592,33 @@ bool FileManager::IsSelfNoFollow(const char* Pathname, int flags) const {
   return strcmp(Pathname, "/proc/self/exe") == 0 || strcmp(Pathname, "/proc/thread-self/exe") == 0 || strcmp(Pathname, PidSelfPath) == 0;
 }
 
+static uint64_t CopyExePathToUser(const fextl::string& App, char* buf, size_t bufsiz) {
+  // Like Linux: copy the link text without a terminator, -EFAULT if the buffer is bad.
+  const size_t Len = std::min(bufsiz, App.size());
+  if (FaultSafeUserMemAccess::CopyToUser(buf, App.c_str(), Len)) {
+    errno = EFAULT;
+    return -1;
+  }
+  return Len;
+}
+
+///< Returns true if the pathname is self and symlink flags are set NOFOLLOW.
+bool FileManager::IsSelfNoFollow(const char* Pathname, int flags) const {
+  const bool Follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+  if (Follow) {
+    // If we are following the self symlink then we don't care about this.
+    return false;
+  }
+
+  return IsProcSelfExe(Pathname, CurrentPID);
+}
+
 std::optional<std::string_view> FileManager::GetSelf(const char* Pathname) const {
   if (!Pathname) {
     return std::nullopt;
   }
 
-  char PidSelfPath[50];
-  snprintf(PidSelfPath, sizeof(PidSelfPath), "/proc/%i/exe", CurrentPID);
-
-  if (strcmp(Pathname, "/proc/self/exe") == 0 || strcmp(Pathname, "/proc/thread-self/exe") == 0 || strcmp(Pathname, PidSelfPath) == 0) {
+  if (IsProcSelfExe(Pathname, CurrentPID)) {
     return Filename();
   }
 
@@ -634,11 +645,11 @@ static bool ShouldSkipOpenInEmu(int flags) {
 }
 
 bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
-  char Tmp[PATH_MAX + 1];
-
-  if (fd < 0) {
+  if (fd < 0 || (flags & O_DIRECTORY)) {
     return false;
   }
+
+  char Tmp[PATH_MAX + 1];
 
   // Get the path of the file we just opened
   auto PathLength = FEX::get_fdpath(fd, Tmp);
@@ -827,18 +838,8 @@ static std::optional<uint64_t> ReadlinkTraceeExe(const char* Path, char* Buf, si
 uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
   // calculate the non-self link to exe
   // Some executables do getpid, stat("/proc/$pid/exe")
-  char PidSelfPath[50];
-  snprintf(PidSelfPath, 50, "/proc/%i/exe", CurrentPID);
-
-  if (strcmp(pathname, "/proc/self/exe") == 0 || strcmp(pathname, "/proc/thread-self/exe") == 0 || strcmp(pathname, PidSelfPath) == 0) {
-    // Like Linux: copy the link text without a terminator, -EFAULT if the buffer is bad.
-    const auto& App = Filename();
-    const size_t Len = std::min(bufsiz, App.size());
-    if (FaultSafeUserMemAccess::CopyToUser(buf, App.c_str(), Len)) {
-      errno = EFAULT;
-      return -1;
-    }
-    return Len;
+  if (IsProcSelfExe(pathname, CurrentPID)) {
+    return CopyExePathToUser(Filename(), buf, bufsiz);
   }
 
   if (auto Traced = ReadlinkTraceeExe(pathname, buf, bufsiz)) {
@@ -913,18 +914,8 @@ uint64_t FileManager::Readlinkat(int dirfd, const char* pathname, char* buf, siz
     }
   }
 
-  char PidSelfPath[50];
-  snprintf(PidSelfPath, 50, "/proc/%i/exe", CurrentPID);
-
-  if (Path == "/proc/self/exe" || Path == "/proc/thread-self/exe" || Path == PidSelfPath) {
-    // Like Linux: copy the link text without a terminator, -EFAULT if the buffer is bad.
-    const auto& App = Filename();
-    const size_t Len = std::min(bufsiz, App.size());
-    if (FaultSafeUserMemAccess::CopyToUser(buf, App.c_str(), Len)) {
-      errno = EFAULT;
-      return -1;
-    }
-    return Len;
+  if (IsProcSelfExe(Path.c_str(), CurrentPID)) {
+    return CopyExePathToUser(Filename(), buf, bufsiz);
   }
 
   if (!Path.empty() && Path[0] == '/') {

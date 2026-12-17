@@ -3594,6 +3594,16 @@
         "dup v27.4s, v27.s[0]"
       ]
     },
+    "shufps xmm0, xmm0, 0x1b": {
+      "ExpectedInstructionCount": 0,
+      "Comment": "0x0f 0xc6 same-source reverse",
+      "ExpectedArm64ASM": []
+    },
+    "shufps xmm0, xmm0, 0xe4": {
+      "ExpectedInstructionCount": 0,
+      "Comment": "0x0f 0xc6 same-source identity",
+      "ExpectedArm64ASM": []
+    },
     "bswap eax": {
       "ExpectedInstructionCount": 1,
       "Comment": "0x0f 0xc8",

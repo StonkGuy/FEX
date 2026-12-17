@@ -7,17 +7,30 @@ namespace FEX::HLE::FaultSafeUserMemAccess {
 #ifdef ARCHITECTURE_arm64
 __attribute__((naked)) size_t CopyFromUser(void* Dest, const void* Src, size_t Size) {
   __asm volatile(R"(
-  // Early exit if a memcpy of size zero.
-  cbz x2, 2f;
+  .globl CopyFromUser_Begin
+  CopyFromUser_Begin:
+    cmp x2, 8;
+    b.lo 2f;
 
   1:
-  .globl CopyFromUser_FaultInst
-  CopyFromUser_FaultInst:
-    ldrb w3, [x1], 1; // <- This line can fault.
+    ldr x3, [x1], 8; // <- Can fault.
+    str x3, [x0], 8;
+    sub x2, x2, 8;
+    cmp x2, 8;
+    b.hs 1b;
+
+  2:
+    cbz x2, 4f;
+
+  3:
+    ldrb w3, [x1], 1; // <- Can fault.
     strb w3, [x0], 1;
     sub x2, x2, 1;
-    cbnz x2, 1b;
-2:
+    cbnz x2, 3b;
+
+  .globl CopyFromUser_End
+  CopyFromUser_End:
+  4:
     mov x0, 0;
     ret;
   )" ::
@@ -26,17 +39,30 @@ __attribute__((naked)) size_t CopyFromUser(void* Dest, const void* Src, size_t S
 
 __attribute__((naked)) size_t CopyToUser(void* Dest, const void* Src, size_t Size) {
   __asm volatile(R"(
-  // Early exit if a memcpy of size zero.
-  cbz x2, 2f;
+  .globl CopyToUser_Begin
+  CopyToUser_Begin:
+    cmp x2, 8;
+    b.lo 2f;
 
   1:
+    ldr x3, [x1], 8;
+    str x3, [x0], 8; // <- Can fault.
+    sub x2, x2, 8;
+    cmp x2, 8;
+    b.hs 1b;
+
+  2:
+    cbz x2, 4f;
+
+  3:
     ldrb w3, [x1], 1;
-  .globl CopyToUser_FaultInst
-  CopyToUser_FaultInst:
-    strb w3, [x0], 1; // <- This line can fault.
+    strb w3, [x0], 1; // <- Can fault.
     sub x2, x2, 1;
-    cbnz x2, 1b;
-2:
+    cbnz x2, 3b;
+
+  .globl CopyToUser_End
+  CopyToUser_End:
+  4:
     mov x0, 0;
     ret;
   )" ::
@@ -63,11 +89,11 @@ bool IsStringReadable(const char* Src) {
 extern "C" uint64_t StringReadable_FaultInst;
 void* const StringReadable_FaultLocation = &StringReadable_FaultInst;
 
-extern "C" uint64_t CopyFromUser_FaultInst;
-void* const CopyFromUser_FaultLocation = &CopyFromUser_FaultInst;
+extern "C" const uint8_t CopyFromUser_Begin[];
+extern "C" const uint8_t CopyFromUser_End[];
 
-extern "C" uint64_t CopyToUser_FaultInst;
-void* const CopyToUser_FaultLocation = &CopyToUser_FaultInst;
+extern "C" const uint8_t CopyToUser_Begin[];
+extern "C" const uint8_t CopyToUser_End[];
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED && defined(ARCHITECTURE_arm64)
 __attribute__((naked)) static bool VerifyIsReadableImpl(const void* Src, size_t Size) {
@@ -177,8 +203,8 @@ void* const UserStringReadable_FaultLocation = &UserStringReadable_FaultInst;
 
 bool IsFaultLocation(uint64_t PC) {
   bool IsMemcpyFault = false;
-  IsMemcpyFault |= reinterpret_cast<void*>(PC) == CopyToUser_FaultLocation;
-  IsMemcpyFault |= reinterpret_cast<void*>(PC) == CopyFromUser_FaultLocation;
+  IsMemcpyFault |= PC >= reinterpret_cast<uintptr_t>(CopyToUser_Begin) && PC < reinterpret_cast<uintptr_t>(CopyToUser_End);
+  IsMemcpyFault |= PC >= reinterpret_cast<uintptr_t>(CopyFromUser_Begin) && PC < reinterpret_cast<uintptr_t>(CopyFromUser_End);
   IsMemcpyFault |= reinterpret_cast<void*>(PC) == StringReadable_FaultLocation;
   // The frontend reading guest code that another guest thread revoked (FEXCore::Utils::FaultSafeRead).
   IsMemcpyFault |= FEXCore::Utils::FaultSafeRead::IsFaultLocation(PC);

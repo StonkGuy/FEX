@@ -11,8 +11,10 @@ namespace FEX {
 
 [[nodiscard]]
 inline int get_fdpath(int fd, char* SymlinkPath) {
-  auto Path = fextl::fmt::format("/proc/self/fd/{}", fd);
-  return readlinkat(AT_FDCWD, Path.c_str(), SymlinkPath, PATH_MAX);
+  char Path[32];
+  auto Res = ::fmt::format_to_n(Path, sizeof(Path) - 1, "/proc/self/fd/{}", fd);
+  *Res.out = '\0';
+  return readlinkat(AT_FDCWD, Path, SymlinkPath, PATH_MAX);
 }
 
 } // namespace FEX

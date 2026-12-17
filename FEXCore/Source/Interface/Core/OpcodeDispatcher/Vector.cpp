@@ -1796,10 +1796,18 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
   const uint8_t ShiftAmount = std::popcount(SelectionMask);
 
   const auto SingleLane = [&](Ref LHS, Ref RHS, uint32_t LaneShuffle) -> Ref {
-    if (LHS == RHS && LaneShuffle == 0) {
-      // TODO: We can optimize significantly more shuffles when we know the sources match.
-      // Special case broadcast element 0.
-      return _VDupElement(DstSize, ElementSize, LHS, LaneShuffle & SelectionMask);
+    if (LHS == RHS) {
+      if (ElementSize == OpSize::i32Bit) {
+        return Single128Bit4ByteVectorShuffle(LHS, LaneShuffle);
+      }
+      if (ElementSize == OpSize::i64Bit && (LaneShuffle & 0b11) == 0b10) {
+        return LHS;
+      }
+      if (LaneShuffle == 0) {
+        // TODO: We can optimize significantly more shuffles when we know the sources match.
+        // Special case broadcast element 0.
+        return _VDupElement(DstSize, ElementSize, LHS, LaneShuffle & SelectionMask);
+      }
     }
     if (ElementSize == OpSize::i32Bit) {
       // We can shuffle optimally in a lot of cases.
@@ -1998,6 +2006,11 @@ void OpDispatchBuilder::VSHUFOp(OpcodeArgs, IR::OpSize ElementSize) {
   uint8_t Shuffle = Op->Src[2].Literal();
 
   Ref Result = SHUFOpImpl(OpSizeFromDst(Op), ElementSize, Src1Node, Src2Node, Shuffle);
+  if (OpSizeFromDst(Op) == OpSize::i128Bit && Result == Src1Node) {
+    // Necessary in the event of an identity shuffle, since the register
+    // remains untouched in this case, and we need to zero-extend / truncate.
+    Result = _VMov(OpSize::i128Bit, Result);
+  }
   StoreResultFPR(Op, Result);
 }
 
@@ -5403,6 +5416,12 @@ void OpDispatchBuilder::VPERMILImmOp(OpcodeArgs, IR::OpSize ElementSize) {
     } else {
       Result = Single128Bit4ByteVectorShuffle(Src, Selector);
     }
+  }
+
+  if (!Is256Bit && Result == Src) {
+    // Necessary in the event of an identity shuffle, since the register
+    // remains untouched in this case, and we need to zero-extend / truncate.
+    Result = _VMov(OpSize::i128Bit, Result);
   }
 
   StoreResultFPR(Op, Result);

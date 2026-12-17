@@ -336,7 +336,8 @@ namespace DiskCache {
   // Revision 3: expand DeadFlagCalculationElimination::FoldBranch and fix SVE256 VExtractToGPR upper-lane extraction.
   // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
   // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
-  static constexpr uint16_t FormatVersion = 0x8000 | (5 << 8) | 43;
+  // Revision 6: optimize SHUFOpImpl same-source shuffles + SVE256 128-bit identity truncation and expand 32-bit KillMove ops.
+  static constexpr uint16_t FormatVersion = 0x8000 | (6 << 8) | 43;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

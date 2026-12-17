@@ -848,17 +848,18 @@ uint32_t SyscallHandler::CalculateGuestKernelVersion() {
 
 template<bool Is64Bit>
 void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC) {
-  auto SetResult = [](FEXCore::Core::CpuStateFrame* Frame, uint64_t Result) {
+  auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+  auto SetResult = [Thread](uint64_t Result) {
     const auto Mask = Is64Bit ? ~0ULL : ~0U;
-    auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
     Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = Result & Mask;
   };
 
-  if (FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SyscallUserDispatch.Enabled) [[unlikely]] {
+  const auto& SUD = Thread->SyscallUserDispatch;
+  if (SUD.Enabled && (Frame->State.rip + 2) - SUD.Offset >= SUD.Length) {
     const auto Result = SeccompEmulator.ExecuteSyscallUserDispatch(Frame, JITPC, GetArg(Is64Bit, Frame, 0));
     if (Result.EarlyReturn) {
-      SetResult(Frame, Result.Result);
+      SetResult(Result.Result);
       return;
     }
   }
@@ -879,7 +880,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
     const auto SeccompResult = SeccompEmulator.ExecuteFilter(Frame, JITPC, &Args);
 
     if (SeccompResult.EarlyReturn) {
-      SetResult(Frame, SeccompResult.Result);
+      SetResult(SeccompResult.Result);
       return;
     }
   }
@@ -902,7 +903,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
     if (ReportStops && PtraceEmu::WantsSyscallStops()) {
       Result = PtraceEmu::SyscallExitStop(Frame, SyscallNum, TraceArgs, Result);
     }
-    SetResult(Frame, Result);
+    SetResult(Result);
     return;
   }
 
@@ -955,7 +956,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
       Result = PtraceEmu::SyscallExitStop(Frame, SyscallNum, TraceArgs, Result);
     }
   }
-  SetResult(Frame, Result);
+  SetResult(Result);
 }
 
 void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {

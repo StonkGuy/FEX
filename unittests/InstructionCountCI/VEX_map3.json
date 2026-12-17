@@ -807,6 +807,13 @@
         "dup v16.4s, v17.s[3]"
       ]
     },
+    "vpermilps xmm0, xmm1, 11100100b": {
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "Map 3 0b01 0x03 128-bit identity"
+      ],
+      "ExpectedArm64ASM": []
+    },
     "vpermilps ymm0, ymm1, 00000000b": {
       "ExpectedInstructionCount": 7,
       "Comment": [

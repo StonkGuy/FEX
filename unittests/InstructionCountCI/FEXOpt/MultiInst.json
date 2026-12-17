@@ -1767,6 +1767,55 @@
         "str x26, [x10, #296]",
         "cfinv"
       ]
+    },
+    "mov eax, ecx + add eax, edx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "KillMove eliminates the 32-bit move before 32-bit add with flags"
+      ],
+      "x86Insts": [
+        "mov eax, ecx",
+        "add eax, edx"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "mov eax, ecx + add eax, edx + add eax, esi": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "KillMove eliminates the 32-bit move before 32-bit add (dead flags)"
+      ],
+      "x86Insts": [
+        "mov eax, ecx",
+        "add eax, edx",
+        "add eax, esi"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "mov eax, ecx + imul eax, edx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "KillMove eliminates the 32-bit move before 32-bit mul"
+      ],
+      "x86Insts": [
+        "mov eax, ecx",
+        "imul eax, edx"
+      ],
+      "ExpectedArm64ASM": []
+    },
+    "mov eax, ecx + not eax": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 0,
+      "Comment": [
+        "KillMove eliminates the 32-bit move before 32-bit not"
+      ],
+      "x86Insts": [
+        "mov eax, ecx",
+        "not eax"
+      ],
+      "ExpectedArm64ASM": []
     }
   }
 }

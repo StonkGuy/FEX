@@ -14,7 +14,6 @@ $end_info$
 
 #include <FEXCore/fextl/vector.h>
 
-#include <algorithm>
 #include <errno.h>
 #include <cstdint>
 #include <stddef.h>
@@ -28,19 +27,36 @@ struct CpuStateFrame;
 }
 
 namespace FEX::HLE::x64 {
+namespace {
+template<typename Fn>
+uint64_t EpollWaitImpl(FEX::HLE::epoll_event_x86* events, int maxevents, Fn&& SyscallFn) {
+  constexpr int StackCount = 128;
+  struct epoll_event StackEvents[StackCount];
+  fextl::vector<struct epoll_event> HeapEvents;
+  struct epoll_event* Events = StackEvents;
+  if (maxevents > StackCount) {
+    HeapEvents.resize(maxevents);
+    Events = HeapEvents.data();
+  }
+
+  uint64_t Result = SyscallFn(Events);
+
+  if (Result != -1 && Result != 0) {
+    FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
+    for (size_t i = 0; i < Result; ++i) {
+      events[i] = Events[i];
+    }
+  }
+  SYSCALL_ERRNO();
+}
+} // namespace
+
 void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(
     epoll_wait, [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevents, int timeout) -> uint64_t {
-      fextl::vector<struct epoll_event> Events(std::max(0, maxevents));
-      uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.data(), maxevents, timeout, nullptr, 8);
-
-      if (Result != -1) {
-        FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
-        for (size_t i = 0; i < Result; ++i) {
-          events[i] = Events[i];
-        }
-      }
-      SYSCALL_ERRNO();
+      return EpollWaitImpl(events, maxevents, [&](struct epoll_event* Events) -> uint64_t {
+        return ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events, maxevents, timeout, nullptr, 8);
+      });
     });
 
   REGISTER_SYSCALL_IMPL_X64(epoll_ctl, [](FEXCore::Core::CpuStateFrame* Frame, int epfd, int op, int fd, FEX::HLE::epoll_event_x86* event) -> uint64_t {
@@ -65,35 +81,17 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(epoll_pwait,
                             [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevent, int timeout,
                                const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
-                              fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
-
-                              uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
-
-                              if (Result != -1) {
-                                FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
-                                for (size_t i = 0; i < Result; ++i) {
-                                  events[i] = Events[i];
-                                }
-                              }
-
-                              SYSCALL_ERRNO();
+                              return EpollWaitImpl(events, maxevent, [&](struct epoll_event* Events) -> uint64_t {
+                                return ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events, maxevent, timeout, sigmask, sigsetsize);
+                              });
                             });
 
   REGISTER_SYSCALL_IMPL_X64(epoll_pwait2,
                             [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevent,
                                timespec* timeout, const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
-                              fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
-
-                              uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
-
-                              if (Result != -1) {
-                                FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
-                                for (size_t i = 0; i < Result; ++i) {
-                                  events[i] = Events[i];
-                                }
-                              }
-
-                              SYSCALL_ERRNO();
+                              return EpollWaitImpl(events, maxevent, [&](struct epoll_event* Events) -> uint64_t {
+                                return ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events, maxevent, timeout, sigmask, sigsetsize);
+                              });
                             });
 }
 } // namespace FEX::HLE::x64
