@@ -546,10 +546,6 @@ if (NOT TUNE_ARCH STREQUAL "generic")
   else()
     message(FATAL_ERROR "Trying to compile arch type '${TUNE_ARCH_STRING}' but the compiler doesn't support this")
   endif()
-elseif(ARCHITECTURE_arm64)
-  # Need to always append crc
-  check_cxx_compiler_flag("-march=armv8-a+crc" COMPILER_SUPPORTS_ARCH_TYPE)
-  list(APPEND FEX_TUNE_COMPILE_FLAGS "-march=armv8-a+crc")
 endif()
 
 if (TUNE_CPU STREQUAL "native")
@@ -568,7 +564,7 @@ if (TUNE_CPU STREQUAL "native")
         "/proc/cpuinfo" "${CMAKE_CXX_COMPILER_VERSION}"
         OUTPUT_VARIABLE AARCH64_CPU)
 
-      string(STRIP ${AARCH64_CPU} AARCH64_CPU)
+      string(STRIP "${AARCH64_CPU}" AARCH64_CPU)
 
       execute_process(COMMAND python3 "${PROJECT_SOURCE_DIR}/Scripts/NeedDisabledSVE.py"
         RESULT_VARIABLE NEEDS_SVE_DISABLED)
@@ -578,9 +574,23 @@ if (TUNE_CPU STREQUAL "native")
         set(AARCH64_CPU "cortex-a78")
       endif()
 
-      check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
-      if(COMPILER_SUPPORTS_CPU_TYPE)
-        list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}")
+      if (AARCH64_CPU)
+        if (TUNE_ARCH STREQUAL "generic")
+          check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}+crc" COMPILER_SUPPORTS_CPU_CRC_TYPE)
+          if(COMPILER_SUPPORTS_CPU_CRC_TYPE)
+            list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}+crc")
+          else()
+            check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
+            if(COMPILER_SUPPORTS_CPU_TYPE)
+              list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}")
+            endif()
+          endif()
+        else()
+          check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
+          if(COMPILER_SUPPORTS_CPU_TYPE)
+            list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}")
+          endif()
+        endif()
       endif()
     endif()
   else()
@@ -590,12 +600,49 @@ if (TUNE_CPU STREQUAL "native")
     endif()
   endif()
 elseif (NOT TUNE_CPU STREQUAL "none")
-  check_cxx_compiler_flag("-mcpu=${TUNE_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
-  if(COMPILER_SUPPORTS_CPU_TYPE)
-    list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${TUNE_CPU}")
+  set(_FEX_SELECTED_TUNE_FLAG "")
+  if (ARCHITECTURE_arm64 AND TUNE_ARCH STREQUAL "generic")
+    check_cxx_compiler_flag("-mcpu=${TUNE_CPU}+crc" COMPILER_SUPPORTS_CPU_CRC_TYPE)
+    if(COMPILER_SUPPORTS_CPU_CRC_TYPE)
+      set(_FEX_SELECTED_TUNE_FLAG "-mcpu=${TUNE_CPU}+crc")
+    endif()
+  endif()
+
+  if (NOT _FEX_SELECTED_TUNE_FLAG)
+    check_cxx_compiler_flag("-mcpu=${TUNE_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
+    if(COMPILER_SUPPORTS_CPU_TYPE)
+      set(_FEX_SELECTED_TUNE_FLAG "-mcpu=${TUNE_CPU}")
+    elseif(ARCHITECTURE_arm64 AND TUNE_CPU MATCHES "^apple-m[0-9]+$")
+      foreach(_FEX_APPLE_FALLBACK
+          "-mcpu=apple-m1+crc"
+          "-mcpu=apple-m1"
+          "-mcpu=apple-a14+crc"
+          "-mcpu=apple-a14"
+          "-march=armv8.4-a+crc+lse"
+          "-march=armv8.1-a+crc+lse")
+        string(MAKE_C_IDENTIFIER "COMPILER_SUPPORTS${_FEX_APPLE_FALLBACK}" _FEX_FALLBACK_VAR)
+        check_cxx_compiler_flag("${_FEX_APPLE_FALLBACK}" ${_FEX_FALLBACK_VAR})
+        if(${_FEX_FALLBACK_VAR})
+          set(_FEX_SELECTED_TUNE_FLAG "${_FEX_APPLE_FALLBACK}")
+          break()
+        endif()
+      endforeach()
+    endif()
+  endif()
+
+  if (_FEX_SELECTED_TUNE_FLAG)
+    list(APPEND FEX_TUNE_COMPILE_FLAGS "${_FEX_SELECTED_TUNE_FLAG}")
   else()
-    message(FATAL_ERROR "Trying to compile cpu type '${TUNE_CPU}' "
-      "but the compiler doesn't support this")
+    message(WARNING "Trying to compile cpu type '${TUNE_CPU}' "
+      "but the compiler doesn't support this; falling back to default arch tuning")
+  endif()
+endif()
+
+if (ARCHITECTURE_arm64 AND TUNE_ARCH STREQUAL "generic" AND NOT FEX_TUNE_COMPILE_FLAGS)
+  # Need to always append crc when no -mcpu target was selected
+  check_cxx_compiler_flag("-march=armv8-a+crc" COMPILER_SUPPORTS_ARCH_TYPE)
+  if(COMPILER_SUPPORTS_ARCH_TYPE)
+    list(APPEND FEX_TUNE_COMPILE_FLAGS "-march=armv8-a+crc")
   endif()
 endif()
 

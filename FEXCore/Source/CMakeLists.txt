@@ -272,6 +272,7 @@ if (MINGW)
 endif()
 
 AddDefaultOptionsToTarget(FEXCore_Base)
+target_compile_options(FEXCore_Base PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
 
 if (ENABLE_FEXCORE_PROFILER AND FEXCORE_PROFILER_BACKEND STREQUAL "TRACY")
   target_link_libraries(FEXCore_Base PUBLIC TracyClient)

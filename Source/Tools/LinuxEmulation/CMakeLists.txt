@@ -66,6 +66,7 @@ add_library(LinuxEmulation STATIC
   LinuxSyscalls/Syscalls/Stubs.cpp)
 
 target_compile_options(LinuxEmulation PRIVATE
+  ${FEX_TUNE_COMPILE_FLAGS}
   -Wall
   -Werror=cast-qual
   -Werror=ignored-qualifiers

@@ -3,8 +3,12 @@ import re
 import sys
 try:
     from packaging.version import Version as version_check
-except:
-    from pkg_resources import parse_version as version_check
+except ImportError:
+    try:
+        from pkg_resources import parse_version as version_check
+    except ImportError:
+        def version_check(v):
+            return tuple(int(x) for x in re.findall(r'\d+', v))
 
 # Order this list from oldest to newest
 # try not to list something newer than our minimum compiler supported version
@@ -90,6 +94,89 @@ BigCoreIDs = {
             ],
         # QEmu HVF 10.2+
         tuple([0x61, 0]): "apple-a13", # Can't determine variant, choose lowest.
+        # Apple Silicon M1 family (Icestorm / Firestorm, M1/Pro/Max/Ultra)
+        tuple([0x61, 0x22]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+            ],
+        tuple([0x61, 0x23]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+            ],
+        tuple([0x61, 0x24]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+            ],
+        tuple([0x61, 0x25]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+            ],
+        tuple([0x61, 0x28]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+            ],
+        tuple([0x61, 0x29]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+            ],
+        # Apple Silicon M2 family (Blizzard / Avalanche, M2/Pro/Max/Ultra)
+        tuple([0x61, 0x32]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+            ],
+        tuple([0x61, 0x33]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+            ],
+        tuple([0x61, 0x34]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+            ],
+        tuple([0x61, 0x35]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+            ],
+        tuple([0x61, 0x38]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+            ],
+        tuple([0x61, 0x39]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+            ],
+        # Apple Silicon M3 family
+        tuple([0x61, 0x48]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+              ["apple-m3", "18.0"],
+            ],
+        tuple([0x61, 0x49]):
+            [ ["apple-a13", "0.0"],
+              ["apple-a14", "12.0"],
+              ["apple-m1", "14.0"],
+              ["apple-m2", "16.0"],
+              ["apple-m3", "18.0"],
+            ],
         # Ampere Computing
         tuple([0xc0, 0xac3]): "ampere1",
         tuple([0xc0, 0xac4]): "ampere1a",
@@ -122,22 +209,33 @@ if (len(sys.argv) < 3):
 
 clang_version = sys.argv[2]
 cpuinfo = []
-with open(sys.argv[1]) as cpuinfo_file:
-    current_implementer = 0
-    current_part = 0
-    for line in cpuinfo_file:
-        line = line.strip()
-        if "CPU implementer" in line:
-            current_implementer = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
-        if "CPU part" in line:
-            current_part = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
-            cpuinfo += {tuple([current_implementer, current_part])}
+try:
+    with open(sys.argv[1]) as cpuinfo_file:
+        current_implementer = 0
+        current_part = 0
+        for line in cpuinfo_file:
+            line = line.strip()
+            if "CPU implementer" in line:
+                current_implementer = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
+            if "CPU part" in line:
+                current_part = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
+                cpuinfo += {tuple([current_implementer, current_part])}
+except OSError:
+    print("cortex-a57")
+    sys.exit(0)
 
 largest_big = "cortex-a57"
 largest_little = "cortex-a53"
+matched_exact = False
+apple_fallback_list = [
+    ["apple-a13", "0.0"],
+    ["apple-a14", "12.0"],
+    ["apple-m1", "14.0"],
+]
 
 for core in cpuinfo:
     if BigCoreIDs.get(core):
+        matched_exact = True
         IDList = BigCoreIDs.get(core)
         if type(IDList) is list:
             for ID in IDList:
@@ -145,6 +243,10 @@ for core in cpuinfo:
                     largest_big = ID[0]
         else:
             largest_big = BigCoreIDs.get(core)
+    elif not matched_exact and core[0] == 0x61:
+        for ID in apple_fallback_list:
+            if version_check(clang_version) >= version_check(ID[1]):
+                largest_big = ID[0]
 
     if LittleCoreIDs.get(core):
         largest_little = LittleCoreIDs.get(core)
