@@ -1205,7 +1205,9 @@ SyscallHandler::TrackMremapResult SyscallHandler::TrackMremap(FEXCore::Core::Int
     Res.AddTouch =
       VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, NewFlags, OldProt, ReadImpliesExec, &DeferredDeletions);
   }
-  if (OldFlags.Shared && OldProt.Writable && ResourceHasOtherExecutableMirror(OldResource, NewAddress, ReadImpliesExec)) {
+  if (OldProt.Writable &&
+      (((NewAddress != OldAddress || NewSize > OldSize) && OldProt.IsExecutable(ReadImpliesExec)) ||
+       (OldFlags.Shared && ResourceHasOtherExecutableMirror(OldResource, NewAddress, ReadImpliesExec)))) {
     if (NewSize <= 64ULL * 1024 * 1024) {
       MarkProtectedCodePagesInBloom(NewAddress, NewSize);
     } else {
