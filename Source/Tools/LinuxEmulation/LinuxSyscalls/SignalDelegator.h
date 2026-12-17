@@ -209,6 +209,7 @@ private:
 
   std::array<SignalHandler, MAX_SIGNALS + 1> HostHandlers {};
   std::atomic<uint64_t> RequiredSignalsMask {0};
+  std::atomic<uint64_t> GuestIgnoredMask {0};
   static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
   FEX::VDSO::VDSOEntrypoints VDSOPointers {};

@@ -889,7 +889,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
   // Emulated ptrace syscall stops: a tracer that resumed us with PTRACE_SYSCALL sees entry/exit stops with the
   // x86-64 view of the syscall (see PtraceEmu.h).
   uint64_t TraceArgs[6] {};
-  const bool ReportStops = Is64Bit && PtraceEmu::WantsSyscallStops();
+  const bool ReportStops = Is64Bit && PtraceEmu::IsTraceeActiveFast() && PtraceEmu::WantsSyscallStops();
   if (ReportStops) {
     for (unsigned i = 0; i < 6; ++i) {
       TraceArgs[i] = GetArg(Is64Bit, Frame, i + 1);
@@ -937,7 +937,9 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
 #endif
 
   if constexpr (Is64Bit) {
-    PtraceEmu::ApplyPendingFlush(Frame);
+    if (PtraceEmu::IsTraceeActiveFast()) [[unlikely]] {
+      PtraceEmu::ApplyPendingFlush(Frame);
+    }
     // clone/fork/vfork/clone3 returned 0: this is the child. A forked child is not traced.
     if (Result == 0 && (SyscallNum == 56 || SyscallNum == 57 || SyscallNum == 58 || SyscallNum == 435)) {
       constexpr uint64_t CloneVM = 0x100;
@@ -970,8 +972,12 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
 
   // Skip past the `syscall` or `int 0x80` instruction (both are 2 bytes) unless a ptrace tracer rewrote RIP.
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  if (const uint64_t NewRip = PtraceEmu::TakePendingRip()) {
-    Thread->Thread->CurrentFrame->State.rip = NewRip;
+  if (PtraceEmu::HasPendingRipFast()) [[unlikely]] {
+    if (const uint64_t NewRip = PtraceEmu::TakePendingRip()) {
+      Thread->Thread->CurrentFrame->State.rip = NewRip;
+    } else {
+      Thread->Thread->CurrentFrame->State.rip += 2;
+    }
   } else {
     Thread->Thread->CurrentFrame->State.rip += 2;
   }

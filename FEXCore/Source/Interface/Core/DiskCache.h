@@ -335,7 +335,8 @@ namespace DiskCache {
   // Revision 2: stop coalescing OP_PUSH/OP_POP across OP_GUESTOPCODE boundaries.
   // Revision 3: expand DeadFlagCalculationElimination::FoldBranch and fix SVE256 VExtractToGPR upper-lane extraction.
   // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
-  static constexpr uint16_t FormatVersion = 0x8000 | (4 << 8) | 43;
+  // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
+  static constexpr uint16_t FormatVersion = 0x8000 | (5 << 8) | 43;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

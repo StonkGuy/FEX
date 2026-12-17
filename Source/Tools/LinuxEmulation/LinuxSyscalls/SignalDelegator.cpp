@@ -607,6 +607,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
       // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
       std::lock_guard lk(GuestDelegatorMutex);
       GuestAction->sigaction_handler.handler = SIG_DFL;
+      if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS)) {
+        GuestIgnoredMask.fetch_and(~(1ULL << (Signal - 1)), std::memory_order_release);
+      }
     }
 
     // If this signal is not required by FEX then we can fully uninstall the host handler as well.
@@ -1170,6 +1173,7 @@ void SignalDelegator::ForceGuestSigSegv(uint64_t BadSP) {
   // re-raised SIGSEGV would re-enter SetupFrame_x64 with the same bad SP. force_sigsegv resets to SIG_DFL first.
   SignalHandler& Handler = HostHandlers[SIGSEGV];
   Handler.GuestAction.sigaction_handler.handler = SIG_DFL;
+  GuestIgnoredMask.fetch_and(~(1ULL << (SIGSEGV - 1)), std::memory_order_release);
   Handler.OldAction.handler = SIG_DFL;
   ::signal(SIGSEGV, SIG_DFL);
 
@@ -1243,12 +1247,14 @@ void SignalDelegator::QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Th
 
   bool WasIgnored {};
   SignalHandler& SignalHandler = HostHandlers[Signal];
-  if (SignalHandler.GuestAction.sigaction_handler.handler == SIG_IGN && !SignalHandler.Required.load(std::memory_order_relaxed)) {
+  if ((GuestIgnoredMask.load(std::memory_order_acquire) & SignalMask) && !SignalHandler.Required.load(std::memory_order_relaxed)) {
     ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
     WasIgnored = true;
   }
 
-  ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), ::getpid(), FHU::Syscalls::gettid(), Signal, Info);
+  const pid_t TGID = Thread->ThreadInfo.PID ? static_cast<pid_t>(Thread->ThreadInfo.PID) : ::getpid();
+  const pid_t TID = Thread->ThreadInfo.TID ? static_cast<pid_t>(Thread->ThreadInfo.TID) : FHU::Syscalls::gettid();
+  ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), TGID, TID, Signal, Info);
 
   // Reached only if rt_tgsigqueueinfo returned without dispatching into HandleDispatcherGuestSignal.
   if (WasIgnored) {
@@ -1261,20 +1267,27 @@ void SignalDelegator::QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Th
 }
 
 void SignalDelegator::PrepareForcedGuestSignal(FEX::HLE::ThreadStateObject* Thread, int Signal) {
-  const uint64_t SignalMask = 1ULL << (Signal - 1);
-  const bool Blocked = Thread->SignalInfo.CurrentSignalMask.Val & SignalMask;
-
-  GuestSigAction Action {};
-  RegisterGuestSignalHandler(Signal, nullptr, &Action);
-  const bool Ignored = Action.sigaction_handler.handler == SIG_IGN;
-
-  if (!Blocked && !Ignored) {
+  if (Signal <= 0 || Signal > static_cast<int>(MAX_SIGNALS)) {
     return;
   }
 
-  // force_sig_info_to_task(): a forced signal that is blocked or ignored gets the default disposition and is unblocked.
-  Action.sigaction_handler.handler = SIG_DFL;
-  RegisterGuestSignalHandler(Signal, &Action, nullptr);
+  const uint64_t SignalMask = 1ULL << (Signal - 1);
+  const bool Blocked = (Thread->SignalInfo.CurrentSignalMask.Val & SignalMask) != 0;
+  const bool MaybeIgnored = (GuestIgnoredMask.load(std::memory_order_acquire) & SignalMask) != 0;
+
+  if (!Blocked && !MaybeIgnored) [[likely]] {
+    return;
+  }
+
+  if (MaybeIgnored) {
+    GuestSigAction Action {};
+    RegisterGuestSignalHandler(Signal, nullptr, &Action);
+    if (Action.sigaction_handler.handler == SIG_IGN) {
+      // force_sig_info_to_task(): a forced signal that is ignored gets the default disposition.
+      Action.sigaction_handler.handler = SIG_DFL;
+      RegisterGuestSignalHandler(Signal, &Action, nullptr);
+    }
+  }
   if (Blocked) {
     GuestSigProcMask(Thread, SIG_UNBLOCK, &SignalMask, nullptr);
   }
@@ -1557,6 +1570,14 @@ uint64_t SignalDelegator::RegisterGuestSignalHandler(int Signal, const GuestSigA
     }
 
     HostHandlers[Signal].GuestAction = *Action;
+    if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS)) {
+      const uint64_t Bit = 1ULL << (Signal - 1);
+      if (Action->sigaction_handler.handler == SIG_IGN) {
+        GuestIgnoredMask.fetch_or(Bit, std::memory_order_release);
+      } else {
+        GuestIgnoredMask.fetch_and(~Bit, std::memory_order_release);
+      }
+    }
     // Only attempt to install a new thunk handler if we were installing a new guest action
     if (!InstallHostThunk(Signal)) {
       UpdateHostThunk(Signal);

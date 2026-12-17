@@ -123,7 +123,6 @@ namespace {
   constexpr int X86_PTRACE_EVENT_EXEC = 4;
 
   SharedState StaticState {SharedState::MagicValue};
-  SharedState* Current = &StaticState;
   thread_local uint64_t PendingRip = 0;
 
   // A syscall entry whose exit stop never happened (rt_sigreturn, ...) is closed before the next entry.
@@ -216,7 +215,7 @@ namespace {
 
   // Parks the tracee until the tracer resumes it. The host SIGSTOP is what the tracer's wait4() observes.
   void Stop(uint64_t Nr, const uint64_t Args[6], bool Entry, uint64_t Ret, const uint64_t* Regs) {
-    SharedState& S = *Current;
+    SharedState& S = *CurrentState;
     if (!HasHostTracer()) {
       S.SyscallStops = 0;
       S.Attached = 0;
@@ -240,7 +239,7 @@ namespace {
   // exit stop (or NoOverride).
   uint64_t ApplyTracerWrites(FEXCore::Core::CpuStateFrame* Frame, bool Entry) {
     using namespace FEXCore::X86State;
-    SharedState& S = *Current;
+    SharedState& S = *CurrentState;
 
     if (S.FlushLen) {
       // The tracer poked guest memory through ptrace; FEX's translated code cache cannot see that.
@@ -270,6 +269,9 @@ namespace {
         }
       } else if (i == Rip) {
         PendingRip = V;
+        if (V != 0) {
+          AnyPendingRip.store(1, std::memory_order_relaxed);
+        }
       } else if (i == Rsp) {
         State.gregs[REG_RSP] = V;
       } else if (i == FsBase) {
@@ -293,7 +295,7 @@ namespace {
 
   // Maps the shared state block that a PTRACE_TRACEME child publishes for its tracer.
   void PublishSharedPage() {
-    if (Current != &StaticState) {
+    if (CurrentState != &StaticState) {
       return;
     }
     const int fd = OpenSidecar("state", ::getpid(), O_RDWR | O_CREAT | O_TRUNC);
@@ -304,7 +306,7 @@ namespace {
       void* Page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
       if (Page != MAP_FAILED) {
         std::memcpy(Page, &StaticState, sizeof(SharedState));
-        Current = static_cast<SharedState*>(Page);
+        CurrentState = static_cast<SharedState*>(Page);
       }
     }
     ::close(fd);
@@ -536,12 +538,15 @@ namespace {
 // Tracee side
 // -----------------------------------------------------------------------------------------------------
 
+SharedState* CurrentState = &StaticState;
+std::atomic<uint8_t> AnyPendingRip {0};
+
 bool IsAttached() {
-  return Current->Attached != 0;
+  return CurrentState->Attached != 0;
 }
 
 bool WantsSyscallStops() {
-  return Current->SyscallStops && IsMainThread();
+  return CurrentState->SyscallStops && IsMainThread();
 }
 
 uint64_t SyscallEntryStop(FEXCore::Core::CpuStateFrame* Frame, uint64_t Nr, const uint64_t Args[6]) {
@@ -558,7 +563,7 @@ uint64_t SyscallEntryStop(FEXCore::Core::CpuStateFrame* Frame, uint64_t Nr, cons
   const uint64_t NewNr = Frame->State.gregs[FEXCore::X86State::REG_RAX];
   // If the tracer resumed with PTRACE_CONT instead of PTRACE_SYSCALL the exit of this syscall is never reported, so
   // it must not stay open: a later PTRACE_SYSCALL would start with a stale exit stop for it.
-  Previous.Open = Current->SyscallStops != 0;
+  Previous.Open = CurrentState->SyscallStops != 0;
   Previous.Nr = NewNr;
   std::copy(Args, Args + 6, Previous.Args);
   return NewNr;
@@ -578,15 +583,18 @@ void OnForkedChild(bool SharesAddressSpace) {
     return; // a thread: the state block is shared with the (still traced) parent
   }
   // A forked child is not traced: leave the parent's shared page and drop the inherited flags.
-  Current = &StaticState;
+  CurrentState = &StaticState;
   StaticState.SyscallStops = 0;
   StaticState.Attached = 0;
   StaticState.Pending = 0;
+  StaticState.FlushLen = 0;
+  PendingRip = 0;
+  AnyPendingRip.store(0, std::memory_order_relaxed);
   Previous.Open = false;
 }
 
 void ApplyPendingFlush(FEXCore::Core::CpuStateFrame* Frame) {
-  SharedState& S = *Current;
+  SharedState& S = *CurrentState;
   if (S.FlushLen) {
     const uint64_t Addr = S.FlushAddr;
     const uint64_t Len = S.FlushLen;
@@ -597,7 +605,10 @@ void ApplyPendingFlush(FEXCore::Core::CpuStateFrame* Frame) {
 
 uint64_t TakePendingRip() {
   const uint64_t Rip = PendingRip;
-  PendingRip = 0;
+  if (Rip != 0) {
+    PendingRip = 0;
+    AnyPendingRip.store(0, std::memory_order_relaxed);
+  }
   return Rip;
 }
 
@@ -605,7 +616,7 @@ bool TryGuestSignalStop(FEXCore::Core::CpuStateFrame* Frame, int Signal) {
   if (Signal != SIGTRAP && Signal != SIGSEGV) {
     return false;
   }
-  if (!Frame->SynchronousFaultData.FaultToTopAndGeneratedException || !Current->Attached || !IsMainThread()) {
+  if (!Frame->SynchronousFaultData.FaultToTopAndGeneratedException || !CurrentState->Attached || !IsMainThread()) {
     return false;
   }
 
@@ -614,9 +625,9 @@ bool TryGuestSignalStop(FEXCore::Core::CpuStateFrame* Frame, int Signal) {
   BuildRegs(Frame, ~0ULL, false, Frame->State.gregs[FEXCore::X86State::REG_RAX], Regs);
   Regs[Rip] = Frame->State.rip; // for int3 FEX already points at the next instruction, which matches Linux
 
-  Current->SignalNumber = static_cast<uint64_t>(Signal);
+  CurrentState->SignalNumber = static_cast<uint64_t>(Signal);
   Stop(~0ULL, NoArgs, false, 0, Regs);
-  Current->SignalNumber = 0;
+  CurrentState->SignalNumber = 0;
 
   const uint64_t Override = ApplyTracerWrites(Frame, false);
   if (Override != NoOverride) {
@@ -629,12 +640,12 @@ bool TryGuestSignalStop(FEXCore::Core::CpuStateFrame* Frame, int Signal) {
 }
 
 void RecordExecPath(const std::string& GuestPath) {
-  if (!Current->Attached) {
+  if (!CurrentState->Attached) {
     return;
   }
-  const size_t Len = std::min(GuestPath.size(), sizeof(Current->ExePath) - 1);
-  std::memcpy(Current->ExePath, GuestPath.data(), Len);
-  Current->ExePath[Len] = 0;
+  const size_t Len = std::min(GuestPath.size(), sizeof(CurrentState->ExePath) - 1);
+  std::memcpy(CurrentState->ExePath, GuestPath.data(), Len);
+  CurrentState->ExePath[Len] = 0;
 }
 
 // -----------------------------------------------------------------------------------------------------
@@ -718,7 +729,7 @@ bool HandleRequest(int Request, pid_t Pid, void* Addr, void* Data, uint64_t* Res
       // Only a process that really became a tracee publishes its state: a failing PTRACE_TRACEME (already traced,
       // the common anti-debug probe) has no tracer that would ever remove the /dev/shm file again.
       PublishSharedPage();
-      Current->Attached = 1;
+      CurrentState->Attached = 1;
     }
     return true;
 

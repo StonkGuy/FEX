@@ -7,6 +7,7 @@ $end_info$
 */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -61,6 +62,8 @@ struct SharedState {
   volatile uint64_t Magic;
   volatile uint64_t SyscallStops; ///< Tracer resumed with PTRACE_SYSCALL: report syscall entry/exit stops
   volatile uint64_t Attached;     ///< This process is a ptrace tracee (PTRACE_TRACEME was called)
+  volatile uint64_t FlushAddr;    ///< The tracer wrote tracee memory: invalidate translated code here
+  volatile uint64_t FlushLen;
   volatile uint64_t Pending;      ///< Tracee is currently parked inside an emulated stop
   volatile uint64_t PendingIsEntry;
   volatile uint64_t PendingNr;
@@ -70,10 +73,20 @@ struct SharedState {
   volatile uint64_t DebugRegs[8];      ///< x86-64 DR0-DR7 shadow (DR4/DR5 do not exist; see PtraceEmu.cpp)
   volatile uint64_t DirtyMask;         ///< bit i set: the tracer wrote Regs[i]; apply it when resuming
   volatile uint64_t SignalNumber;      ///< Non-zero: the pending stop is a signal-delivery stop for this signal
-  volatile uint64_t FlushAddr;         ///< The tracer wrote tracee memory: invalidate translated code here
-  volatile uint64_t FlushLen;
   char ExePath[1024];                  ///< Guest path of the image the tracee is about to execve() (see RecordExecPath)
 };
+
+extern SharedState* CurrentState;
+extern std::atomic<uint8_t> AnyPendingRip;
+
+[[gnu::always_inline]] inline bool IsTraceeActiveFast() {
+  const SharedState* S = CurrentState;
+  return (S->Attached | S->SyscallStops | S->FlushLen) != 0;
+}
+
+[[gnu::always_inline]] inline bool HasPendingRipFast() {
+  return AnyPendingRip.load(std::memory_order_relaxed) != 0;
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Tracee side (the process that called PTRACE_TRACEME)
