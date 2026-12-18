@@ -7,7 +7,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 34347
+    "BinaryCacheVersion": 34603
   },
   "Instructions": {
     "vpermq ymm0, ymm1, 1": {

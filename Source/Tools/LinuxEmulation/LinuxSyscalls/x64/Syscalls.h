@@ -15,8 +15,10 @@ $end_info$
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 
@@ -59,8 +61,11 @@ public:
 #endif
   }
 
+  FastSyscallInfo GetFastSyscallInfo() const override;
+
 private:
   void RegisterSyscallHandlers();
+  std::array<int16_t, SYSCALL_x64_MAX> FastSyscallMap {};
 };
 
 fextl::unique_ptr<FEX::HLE::SyscallHandler>

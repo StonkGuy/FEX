@@ -308,13 +308,11 @@ DEF_OP(CondJump) {
 }
 
 DEF_OP(Syscall) {
-  SpillStaticRegs(TMP1);
-
   // The dispatcher continues to the next block, which allocates its own spill slots;
   // release this block's spill slots first, matching ExitFunction.
   ResetStack();
 
-  // Jump to the syscall dispatch handler. We won't return after this.
+  // Jump to the syscall dispatch handler. Static registers remain live until SlowPath spills them.
   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchSyscallHandler));
   br(TMP1);
 }

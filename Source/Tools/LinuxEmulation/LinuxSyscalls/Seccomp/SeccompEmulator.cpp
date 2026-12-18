@@ -174,6 +174,9 @@ void SeccompEmulator::InheritSeccompFilters(FEX::HLE::ThreadStateObject* Parent,
 
   // Copy the operating mode.
   Child->SeccompMode = Parent->SeccompMode;
+  if (!Child->Filters.empty() || Child->SeccompMode != SECCOMP_MODE_DISABLED) {
+    std::atomic_ref<const int16_t*>(Child->Thread->CurrentFrame->FastSyscallMap).store(nullptr, std::memory_order_release);
+  }
 }
 
 void SeccompEmulator::FreeSeccompFilters(FEX::HLE::ThreadStateObject* Thread) {
@@ -322,6 +325,9 @@ void SeccompEmulator::DeserializeFilters(FEXCore::Core::CpuStateFrame* Frame, in
   }
 
   Thread->SeccompMode = Header.SeccompMode;
+  if (!Thread->Filters.empty() || Thread->SeccompMode != SECCOMP_MODE_DISABLED) {
+    std::atomic_ref<const int16_t*>(Frame->FastSyscallMap).store(nullptr, std::memory_order_release);
+  }
   close(FD);
 }
 
@@ -600,6 +606,7 @@ uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uin
   const sock_fprog* prog = Is64BitMode() ? &prog_x64 : &prog_x32;
   SetModeFilter(Frame, 0, prog);
   Thread->SeccompMode = SECCOMP_MODE_STRICT;
+  std::atomic_ref<const int16_t*>(Frame->FastSyscallMap).store(nullptr, std::memory_order_release);
 
   return 0;
 }
@@ -661,6 +668,9 @@ void SeccompEmulator::TSyncFilters(FEXCore::Core::CpuStateFrame* Frame) {
       std::atomic_ref<uint64_t>(Filter->RefCount)++;
     }
     Thread->SeccompMode = ParentThread->SeccompMode;
+    if (!Thread->Filters.empty() || Thread->SeccompMode != SECCOMP_MODE_DISABLED) {
+      std::atomic_ref<const int16_t*>(Thread->Thread->CurrentFrame->FastSyscallMap).store(nullptr, std::memory_order_release);
+    }
   }
 }
 
@@ -755,6 +765,7 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
     // Append the filter to the thread.
     Thread->Filters.emplace_back(&it);
     Thread->SeccompMode = SECCOMP_MODE_FILTER;
+    std::atomic_ref<const int16_t*>(Frame->FastSyscallMap).store(nullptr, std::memory_order_release);
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) {
       TSyncFilters(Frame);
     }

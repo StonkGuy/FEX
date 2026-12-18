@@ -1098,6 +1098,30 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return HostCode;
   }
 
+  auto CollectUnregisteredPages = [](LookupCache* Cache, const auto& Pages) {
+    SmallInlineVector<uint64_t, 8> UnregisteredPages;
+    bool AnyMayBeRegistered = false;
+    for (auto CodePage : Pages) {
+      if (Cache->HasProtectedCodePage(CodePage)) {
+        AnyMayBeRegistered = true;
+        break;
+      }
+    }
+    if (AnyMayBeRegistered) {
+      auto rlk = Cache->AcquireReadLock();
+      for (auto CodePage : Pages) {
+        if (!Cache->HasBlockExecutableRange(CodePage, rlk)) {
+          UnregisteredPages.push_back(CodePage);
+        }
+      }
+    } else {
+      for (auto CodePage : Pages) {
+        UnregisteredPages.push_back(CodePage);
+      }
+    }
+    return UnregisteredPages;
+  };
+
   auto [RangeInfo, Region] = (DiskCache.IsReadingDiskCache() || CodeMapWriter) ?
                                SyscallHandler->QueryExecutableRangeAndFileSection(Thread, GuestRIP) :
                                HLE::ExecutableRangeAndSection {};
@@ -1112,16 +1136,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     if (DiskCacheHit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
       if (LoadedCode.BlockBegin) {
-        // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
-        SmallInlineVector<uint64_t, 8> UnregisteredPages;
-        {
-          auto rlk = Thread->LookupCache->AcquireReadLock();
-          for (auto& CodePage : Hit.GuestPages) {
-            if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
-              UnregisteredPages.push_back(CodePage);
-            }
-          }
-        }
+        // Phase 1: Collect unregistered pages (skipping read lock when bloom guarantees none are registered),
+        // then protect outside lock before publishing.
+        auto UnregisteredPages = CollectUnregisteredPages(Thread->LookupCache.get(), Hit.GuestPages);
         // Protect before publishing, see the comment at the JIT path below.
         MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
 
@@ -1235,15 +1252,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     // CodeInvalidationMutex exclusively.
     CodePages.assign_range(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
 
-    SmallInlineVector<uint64_t, 8> UnregisteredPages;
-    {
-      auto rlk = Thread->LookupCache->AcquireReadLock();
-      for (auto CodePage : BlockInfo->CodePages) {
-        if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
-          UnregisteredPages.push_back(CodePage);
-        }
-      }
-    }
+    auto UnregisteredPages = CollectUnregisteredPages(Thread->LookupCache.get(), BlockInfo->CodePages);
     MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
   }
 

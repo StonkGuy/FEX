@@ -1418,7 +1418,10 @@ void OpDispatchBuilder::AVX128_VPERMILImm(OpcodeArgs, IR::OpSize ElementSize) {
   const auto Selector = Op->Src[1].Literal() & 0xFF;
   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
-  RefPair Result = AVX128_Zext(LoadZeroVector(OpSize::i128Bit));
+  RefPair Result {};
+  if (Is128Bit) {
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  }
 
   if (ElementSize == OpSize::i64Bit) {
     auto DoSwizzle64 = [this](Ref Src, uint8_t Selector) -> Ref {
@@ -1751,11 +1754,24 @@ void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
     return;
   }
 
+  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
+  if (Src1.Low == Src2.Low && Src1.High == Src2.High) {
+    // Self-test: (~Src) & Src == 0 -> CF = 1 (CFInverted = true with C = 0).
+    // ZF = 1 iff no element sign bit is set across low/high lanes.
+    auto OrSign = _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
+    auto ShiftSign = _VUShrI(OpSize::i128Bit, ElementSize, OrSign, ElementSizeInBits - 1);
+    auto MaxSign = _VUMaxV(OpSize::i128Bit, OpSize::i16Bit, ShiftSign);
+    auto SignGPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, MaxSign, 0);
+    HandleNZ00Write();
+    _TestNZ(OpSize::i32Bit, SignGPR, SignGPR);
+    CarryInvert();
+    ZeroPF_AF();
+    return;
+  }
+
   // For 256-bit, we need to split up the operation. This is nontrivial.
   // Let's go the simple route here.
   Ref ZF, CFInv;
-
-  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
 
   {
     // Calculate ZF first.
@@ -1814,6 +1830,19 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
   // For 128-bit, use the common path.
   if (Is128Bit) {
     PTestOpImpl(OpSize::i128Bit, Src1.Low, Src2.Low);
+    return;
+  }
+
+  if (Src1.Low == Src2.Low && Src1.High == Src2.High) {
+    // Self-test: (~Src) & Src == 0 -> CF = 1 (CFInverted = true with C = 0).
+    // ZF = (Src == 0), SF = OF = PF = AF = 0.
+    Ref Max = _VUMax(OpSize::i128Bit, OpSize::i16Bit, Src1.Low, Src1.High);
+    Max = _VUMaxV(OpSize::i128Bit, OpSize::i16Bit, Max);
+    Max = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, Max, 0);
+    HandleNZ00Write();
+    _TestNZ(OpSize::i32Bit, Max, Max);
+    CarryInvert();
+    ZeroPF_AF();
     return;
   }
 

@@ -47,9 +47,6 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
     // If this is the `Syscall` instruction rather than `int 0x80` then we need to do some additional work.
     // RCX = RIP after this instruction
     // R11 = EFlags
-    // Calculate flags.
-    CalculateDeferredFlags();
-
     auto RFLAG = GetPackedRFLAG();
     StoreGPRRegister(X86State::REG_R11, RFLAG, OpSize::i64Bit);
 

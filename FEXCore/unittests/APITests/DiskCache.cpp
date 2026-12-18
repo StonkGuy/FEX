@@ -239,7 +239,7 @@ void ConfigureThreadHandlers() {
 } // namespace
 
 TEST_CASE("DiskCache - FormatVersion unchanged") {
-  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (6U << 8) | 43U));
+  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (7U << 8) | 43U));
 }
 
 TEST_CASE("SyscallHandler - Default QueryExecutableRangeAndFileSection delegates cleanly") {

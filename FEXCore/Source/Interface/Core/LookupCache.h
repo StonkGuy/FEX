@@ -326,9 +326,15 @@ struct GuestToHostMap {
       auto& CodePage = CodePages[CurrentPage];
       rv |= CodePage.empty();
       CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
+      MarkProtectedCodePage(CurrentPage << 12);
     }
 
     return rv;
+  }
+
+  bool HasProtectedCodePage(uint64_t PageAddr) const {
+    const size_t Bit = ProtectedCodePageBit(PageAddr);
+    return (ProtectedCodePageBloom[Bit >> 6].load(std::memory_order_acquire) & (1ULL << (Bit & 63))) != 0;
   }
 
   void ClearCache(const LookupCacheWriteLockToken&);
@@ -460,6 +466,25 @@ private:
     FastL3WriteEnd(Seq);
   }
 
+  static constexpr size_t PROTECTED_CODE_BLOOM_WORDS = 1024;
+  static constexpr size_t PROTECTED_CODE_BLOOM_BITS = PROTECTED_CODE_BLOOM_WORDS * 64;
+  std::array<std::atomic<uint64_t>, PROTECTED_CODE_BLOOM_WORDS> ProtectedCodePageBloom {};
+
+  static size_t ProtectedCodePageBit(uint64_t PageAddr) {
+    return static_cast<size_t>(((PageAddr >> 12) ^ (PageAddr >> 28)) & (PROTECTED_CODE_BLOOM_BITS - 1));
+  }
+
+  void MarkProtectedCodePage(uint64_t PageAddr) {
+    const size_t Bit = ProtectedCodePageBit(PageAddr);
+    ProtectedCodePageBloom[Bit >> 6].fetch_or(1ULL << (Bit & 63), std::memory_order_release);
+  }
+
+  void ClearProtectedCodePages() {
+    for (auto& Word : ProtectedCodePageBloom) {
+      Word.store(0, std::memory_order_relaxed);
+    }
+  }
+
   void FastL3Clear() {
     const uint64_t Seq = FastL3WriteBegin();
     FastL3ActiveTable.store(nullptr, std::memory_order_release);
@@ -565,6 +590,10 @@ public:
   }
 
 
+
+  bool HasProtectedCodePage(uint64_t Page) const {
+    return Shared->HasProtectedCodePage(Page);
+  }
 
   // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
   // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.
@@ -681,20 +710,7 @@ public:
     }
 
     if (!NeedsCallRetFlush && Result.InvalidatedEntries.empty()) {
-      const uint64_t StartPage = Start >> 12;
-      const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
-      const uint64_t EndPage = Last >> 12;
-      const uint64_t PageCount = EndPage - StartPage + 1;
-      if (PageCount <= 64) {
-        for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
-          if (HasTouchedCodePage(Page)) {
-            NeedsCallRetFlush = true;
-            break;
-          }
-        }
-      } else {
-        NeedsCallRetFlush = true;
-      }
+      NeedsCallRetFlush = MayHaveTouchedRange(Start, Length);
     }
 
     return NeedsCallRetFlush;
@@ -880,6 +896,25 @@ private:
     }
     const size_t Bit = TouchedPageBit(PageNum);
     return (TouchedCodePageBloom[Bit >> 6] & (1ULL << (Bit & 63))) != 0;
+  }
+
+  bool MayHaveTouchedRange(uint64_t Start, uint64_t Length) const {
+    if (!TouchedAnyCode || Length == 0) {
+      return false;
+    }
+    const uint64_t StartPage = Start >> 12;
+    const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
+    const uint64_t EndPage = Last >> 12;
+    const uint64_t PageCount = EndPage - StartPage + 1;
+    if (PageCount > 64) {
+      return true;
+    }
+    for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
+      if (HasTouchedCodePage(Page)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void ClearTouchedCodePages() {

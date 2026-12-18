@@ -160,7 +160,8 @@ public:
 
   void SaveTelemetry();
 
-  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP = true);
+  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP = true,
+                bool NZCVAlreadySpilled = false);
 
 private:
   enum DefaultBehaviourType {
@@ -279,6 +280,21 @@ private:
   bool IsAddressInDispatcherF64Helpers(uint64_t Address) const {
     return Config.DispatcherF64HelpersBegin && Address >= Config.DispatcherF64HelpersBegin &&
            Address < Config.DispatcherF64HelpersEnd;
+  }
+
+  bool IsAddressInFastSyscall(uint64_t Address) const {
+    return Config.FastSyscallEnd && Address >= Config.FastSyscallBegin && Address < Config.FastSyscallEnd;
+  }
+
+  bool IsAddressInFastSyscallNZCVSpilled(uint64_t Address) const {
+    return (Config.FastSyscallNZCVSpilledEnd && Address >= Config.FastSyscallNZCVSpilledBegin && Address < Config.FastSyscallNZCVSpilledEnd) ||
+           (Config.SlowSyscallNZCVRestoreEnd && Address >= Config.SlowSyscallNZCVRestoreBegin && Address < Config.SlowSyscallNZCVRestoreEnd);
+  }
+
+  bool IsAddressInSyscallTrampoline(uint64_t Address) const {
+    const uint64_t SlowBegin = Config.SlowSyscallNZCVRestoreBegin ? Config.SlowSyscallNZCVRestoreBegin : Config.SlowSyscallSpillBegin;
+    return IsAddressInFastSyscall(Address) ||
+           (Config.SlowSyscallSpillEnd && Address >= SlowBegin && Address < Config.SlowSyscallSpillEnd);
   }
 
   /*

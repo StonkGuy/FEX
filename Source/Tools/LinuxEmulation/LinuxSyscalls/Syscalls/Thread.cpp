@@ -508,6 +508,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                                 return -EINVAL;
                               }
                               SUD = {};
+                              Frame->SUDAllowOffset = 0;
+                              Frame->SUDAllowLength = ~0ULL;
                               return 0;
                             case PR_SYS_DISPATCH_ON:
                               if (arg3 && arg3 + arg4 <= arg3) {
@@ -520,6 +522,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               SUD.Length = arg4;
                               SUD.Selector = arg5;
                               SUD.Enabled = true;
+                              Frame->SUDAllowOffset = arg3;
+                              Frame->SUDAllowLength = arg4;
                               return 0;
                             default: return -EINVAL;
                             }

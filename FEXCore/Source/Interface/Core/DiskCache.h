@@ -337,7 +337,8 @@ namespace DiskCache {
   // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
   // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
   // Revision 6: optimize SHUFOpImpl same-source shuffles + SVE256 128-bit identity truncation and expand 32-bit KillMove ops.
-  static constexpr uint16_t FormatVersion = 0x8000 | (6 << 8) | 43;
+  // Revision 7: fast-path syscall trampoline, PTEST/VTESTP self-test, DPPS 2D/3D zero-mask, 4-byte shuffles, and SyscallOp flags.
+  static constexpr uint16_t FormatVersion = 0x8000 | (7 << 8) | 43;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

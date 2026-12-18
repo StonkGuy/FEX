@@ -117,9 +117,10 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
   BlockLinks_mbr.release();
   // Allocate a new pointer from the BlockLinks pma again.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
-  // All code is gone, clear the block list, CodePages, and FastL3Table
+  // All code is gone, clear the block list, CodePages, ProtectedCodePageBloom, and FastL3Table
   BlockList.clear();
   CodePages.clear();
+  ClearProtectedCodePages();
   FastL3Clear();
 }
 

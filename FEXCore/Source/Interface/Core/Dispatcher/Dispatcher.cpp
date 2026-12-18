@@ -79,6 +79,14 @@ void Dispatcher::EmitDispatcher() {
 #else
   constexpr bool UseFastL3Lookup = false;
 #endif
+  ARMEmitter::ForwardLabel l_FastSyscallPtraceStatePtr;
+  const auto FastSyscall =
+    CTX->SyscallHandler ? CTX->SyscallHandler->GetFastSyscallInfo() : FEXCore::HLE::SyscallHandler::FastSyscallInfo {};
+#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && !defined(ARCHITECTURE_arm64ec)
+  const bool EmitFastSyscall = CTX->Config.Is64BitMode() && FastSyscall.SyscallMap && FastSyscall.SyscallMapSize > 0;
+#else
+  constexpr bool EmitFastSyscall = false;
+#endif
 
   // Push all the register we need to save
   PushCalleeSavedRegisters();
@@ -672,38 +680,45 @@ void Dispatcher::EmitDispatcher() {
   }
 
   {
-    // All dynamic and static registers are spilled coming in to this handler.
-    // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
+    // Static and dynamic registers remain live coming into ThreadDispatchSyscallHandler.
+    // Verified pure 1:1 passthrough syscalls in 64-bit mode execute inline via svc #0 after
+    // spilling only overlapping x4/x5/x8; everything else falls through to SlowPath.
     ThreadDispatchSyscallHandler = GetCursorAddress<uint64_t>();
 
-    // Store in the state that we are in a syscall
-    // 16bit LoadConstant to be a single instruction
-    // This gives the signal handler a value to check to see if we are in a syscall at all
-    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
-    str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+    auto EmitSlowSyscallBody = [&](ARMEmitter::BiDirectionalLabel* PostSyscallLookupTarget) {
+      SlowSyscallSpillBegin = GetCursorAddress<uint64_t>();
+      SpillStaticRegs(TMP1);
 
-    ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
-    ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
-    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
+      // Store in the state that we are in a syscall.
+      // 16bit LoadConstant to be a single instruction.
+      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
+      str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+      SlowSyscallSpillEnd = GetCursorAddress<uint64_t>();
 
-    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-      GenerateIndirectRuntimeCall<uint64_t, void*, void*, void*>(ARMEmitter::Reg::r3);
-    } else {
-      blr(ARMEmitter::Reg::r3);
-    }
+      ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
+      ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
 
-    // Fix the stack and any values that were stepped on
-    // Syscall result is in any static register that the frontend desired.
-    FillStaticRegs({
-      .OptionalReg = ARMEmitter::Reg::r1,
-      .OptionalReg2 = ARMEmitter::Reg::r2,
-    });
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uint64_t, void*, void*, void*>(ARMEmitter::Reg::r3);
+      } else {
+        blr(ARMEmitter::Reg::r3);
+      }
 
-    // Now the registers we've spilled are back in their original host registers
-    // We can safely claim we are no longer in a syscall
-    str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+      // Fix the stack and any values that were stepped on.
+      FillStaticRegs({
+        .OptionalReg = ARMEmitter::Reg::r1,
+        .OptionalReg2 = ARMEmitter::Reg::r2,
+      });
 
-    {
+      // Now the registers we've spilled are back in their original host registers.
+      str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+      if (PostSyscallLookupTarget) {
+        (void)b(PostSyscallLookupTarget);
+      }
+    };
+
+    auto EmitPostSyscallL1Lookup = [&]() {
       PostSyscallL1LookupAddress = GetCursorAddress<uint64_t>();
       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
@@ -722,6 +737,125 @@ void Dispatcher::EmitDispatcher() {
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
       br(TMP2);
       PostSyscallL1LookupEnd = GetCursorAddress<uint64_t>();
+    };
+
+    if (EmitFastSyscall) {
+      constexpr uint32_t FastSyscallSpillMask = (1U << 4) | (1U << 5) | (1U << 8);
+      LOGMAN_THROW_A_FMT(StaticRegisters[X86State::REG_RAX].Idx() == 4 && StaticRegisters[X86State::REG_RDX].Idx() == 5 &&
+                           StaticRegisters[X86State::REG_RSP].Idx() == 8,
+                         "Unexpected x64 SRA register mapping for fast syscall trampoline");
+
+      ARMEmitter::ForwardLabel l_SlowPath;
+      ARMEmitter::ForwardLabel l_SlowPathRestoreNZCV;
+      ARMEmitter::BiDirectionalLabel l_PostSyscallL1Lookup {};
+
+      FastSyscallBegin = GetCursorAddress<uint64_t>();
+
+      // 1. Check per-thread FastSyscallMap (nulled when seccomp filters are active).
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, FastSyscallMap));
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_SlowPath);
+
+      // 2. Check ptrace emulation tracee active: (SyscallStops | Attached | FlushLen) != 0.
+      if (FastSyscall.PtraceStatePtr) {
+        ldr(TMP2, &l_FastSyscallPtraceStatePtr);
+        ldr(TMP2, TMP2, 0);
+        ldr(TMP3, TMP2, FastSyscall.PtraceSyscallStopsOffset);
+        ldr(TMP4, TMP2, FastSyscall.PtraceAttachedOffset);
+        orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4);
+        ldr(TMP4, TMP2, FastSyscall.PtraceFlushLenOffset);
+        orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4);
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_SlowPath);
+      }
+
+      // Preserve live guest NZCV before Steps 3 & 4 execute cmp instructions.
+      mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
+      str(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+      FastSyscallNZCVSpilledBegin = GetCursorAddress<uint64_t>();
+
+      // 3. Check syscall number bounds and look up ARM64 syscall number (-1 -> SlowPath).
+      const auto RaxReg = StaticRegisters[X86State::REG_RAX];
+      const auto RdxReg = StaticRegisters[X86State::REG_RDX];
+      const auto RspReg = StaticRegisters[X86State::REG_RSP];
+      const auto RdiReg = StaticRegisters[X86State::REG_RDI];
+      const auto RsiReg = StaticRegisters[X86State::REG_RSI];
+      const auto R10Reg = StaticRegisters[X86State::REG_R10];
+      const auto R8Reg = StaticRegisters[X86State::REG_R8];
+      const auto R9Reg = StaticRegisters[X86State::REG_R9];
+
+      if (ARMEmitter::IsImmAddSub(FastSyscall.SyscallMapSize)) {
+        cmp(ARMEmitter::Size::i64Bit, RaxReg, static_cast<uint32_t>(FastSyscall.SyscallMapSize));
+      } else {
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, FastSyscall.SyscallMapSize);
+        cmp(ARMEmitter::Size::i64Bit, RaxReg, TMP2);
+      }
+      (void)b(ARMEmitter::Condition::CC_HS, &l_SlowPathRestoreNZCV);
+
+      ldrsh(TMP1, TMP1, RaxReg, ARMEmitter::ExtendedType::LSL_64, 1);
+      (void)tbnz(TMP1, 63, &l_SlowPathRestoreNZCV);
+
+      // 4. Verify guest PostSyscallRIP is within allowed SUD range (when SUD is disabled, SUDAllowLength is ~0ULL).
+      ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
+      ldr(TMP3, STATE_PTR(CpuStateFrame, SUDAllowOffset));
+      ldr(TMP4, STATE_PTR(CpuStateFrame, SUDAllowLength));
+      sub(ARMEmitter::Size::i64Bit, TMP3, TMP2, TMP3);
+      cmp(ARMEmitter::Size::i64Bit, TMP3, TMP4);
+      (void)b(ARMEmitter::Condition::CC_HS, &l_SlowPathRestoreNZCV);
+
+      // Restore guest NZCV before svc #0 so signals interrupting svc #0 and PostSyscallL1Lookup observe exact guest NZCV.
+      ldr(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+      msr(ARMEmitter::SystemRegister::NZCV, TMP2);
+      FastSyscallNZCVSpilledEnd = GetCursorAddress<uint64_t>();
+
+      // 5. Spill only overlapping x4 (RAX), x5 (RDX), x8 (RSP) and publish InSyscallInfo = 0x0130.
+      SpillStaticRegs(TMP2, {
+                              .GPRSpillMask = FastSyscallSpillMask,
+                              .FPRs = false,
+                              .NZCV = false,
+                              .FPCR = false,
+                              .CallRetSP = false,
+                            });
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, FastSyscallSpillMask);
+      str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+
+      // 6. Marshal ARM64 syscall number & arguments (copy Rdx/x5 before overwriting x5 with R9).
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r8, TMP1);
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, RdiReg);
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, RsiReg);
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, RdxReg);
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r3, R10Reg);
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r4, R8Reg);
+      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r5, R9Reg);
+
+      svc(0);
+
+      // 7. Compute PostSyscallRIP before committing RAX + RIP while InSyscallInfo == 0x0130 for atomic signal visibility.
+      ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
+      str(ARMEmitter::XReg::x0, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, X86State::REG_RAX));
+      str(TMP2, STATE_PTR(CpuStateFrame, State.rip));
+
+      // 8. Restore live RAX, RDX, RSP and clear InSyscallInfo before entering PostSyscallL1Lookup.
+      mov(ARMEmitter::Size::i64Bit, RaxReg, ARMEmitter::XReg::x0);
+      ldr(RdxReg.X(), STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, X86State::REG_RDX));
+      ldr(RspReg.X(), STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, X86State::REG_RSP));
+      str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+      FastSyscallEnd = GetCursorAddress<uint64_t>();
+
+      (void)Bind(&l_PostSyscallL1Lookup);
+      EmitPostSyscallL1Lookup();
+
+      (void)Bind(&l_SlowPathRestoreNZCV);
+      SlowSyscallNZCVRestoreBegin = GetCursorAddress<uint64_t>();
+      ldr(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+      msr(ARMEmitter::SystemRegister::NZCV, TMP2);
+      SlowSyscallNZCVRestoreEnd = GetCursorAddress<uint64_t>();
+
+      (void)Bind(&l_SlowPath);
+      EmitSlowSyscallBody(&l_PostSyscallL1Lookup);
+    } else {
+      EmitSlowSyscallBody(nullptr);
+      EmitPostSyscallL1Lookup();
     }
   }
 
@@ -807,6 +941,10 @@ void Dispatcher::EmitDispatcher() {
     dc64(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::LookupExistingBlockFast));
   }
 #endif
+  if (EmitFastSyscall && FastSyscall.PtraceStatePtr) {
+    (void)Bind(&l_FastSyscallPtraceStatePtr);
+    dc64(reinterpret_cast<uint64_t>(FastSyscall.PtraceStatePtr));
+  }
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();
@@ -2821,7 +2959,9 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
 void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) {
   // Setup dispatcher specific pointers that need to be accessed from JIT code
   {
-    auto& Ptrs = Thread->CurrentFrame->Pointers;
+    auto& Frame = Thread->CurrentFrame;
+    Frame->FastSyscallMap = CTX->SyscallHandler ? CTX->SyscallHandler->GetFastSyscallInfo().SyscallMap : nullptr;
+    auto& Ptrs = Frame->Pointers;
 
     Ptrs.DispatcherLoopTop = AbsoluteLoopTopAddress;
     Ptrs.DispatcherLoopTopFillSRA = AbsoluteLoopTopAddressFillSRA;
@@ -2905,6 +3045,14 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
     .PostSyscallL1LookupEnd = PostSyscallL1LookupEnd,
     .DispatcherF64HelpersBegin = DispatcherF64HelpersBegin,
     .DispatcherF64HelpersEnd = DispatcherF64HelpersEnd,
+    .FastSyscallBegin = FastSyscallBegin,
+    .FastSyscallEnd = FastSyscallEnd,
+    .FastSyscallNZCVSpilledBegin = FastSyscallNZCVSpilledBegin,
+    .FastSyscallNZCVSpilledEnd = FastSyscallNZCVSpilledEnd,
+    .SlowSyscallNZCVRestoreBegin = SlowSyscallNZCVRestoreBegin,
+    .SlowSyscallNZCVRestoreEnd = SlowSyscallNZCVRestoreEnd,
+    .SlowSyscallSpillBegin = SlowSyscallSpillBegin,
+    .SlowSyscallSpillEnd = SlowSyscallSpillEnd,
 
     // SRA information.
     .SRAGPRCount = GPRCount,

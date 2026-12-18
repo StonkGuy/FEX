@@ -1514,10 +1514,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, Shuffle & 0b11);
   }
   case 0b00'00'10'10: {
-    // Weird reverse low elements and broadcast to each half of the register
-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+    // [2, 2, 0, 0]
+    Ref Tmp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 8);
   }
   case 0b00'00'11'10: {
     // First element duplicated and shifted in to the top.
@@ -1590,10 +1589,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
   }
   case 0b01'01'11'11: {
-    ///< Weird reverse odd elements and broadcast to each half of the register
-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+    // [3, 3, 1, 1]
+    Ref Tmp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 8);
   }
   case 0b01'10'01'10: {
     ///< Weird middle elements swizzle plus broadcast
@@ -1642,11 +1640,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
     return _VZip(OpSize::i128Bit, OpSize::i64Bit, Tmp, Tmp);
   }
-  case 0b10'10'00'00: {
-    ///< Broadcast even elements to each half of the register
-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-  }
+  case 0b10'10'00'00:
+    ///< Broadcast even elements to each half of the register: [0, 0, 2, 2]
+    return _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
   case 0b10'10'01'01: {
     ///< Broadcast middle elements to each half of the register
     Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
@@ -1706,15 +1702,200 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
     return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
   }
-  case 0b11'11'01'01: {
-    ///< Broadcast odd elements to each half of the register
-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
-  }
+  case 0b11'11'01'01:
+    ///< Broadcast odd elements to each half of the register: [1, 1, 3, 3]
+    return _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
   case 0b11'11'10'10:
     ///< Broadcast top two elements to each half of the register
     return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+  case 0b00'00'01'01: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+  }
+  case 0b00'00'11'01: {
+    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 0);
+    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Dup);
+  }
+  case 0b00'00'11'11: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+  }
+  case 0b00'01'11'10: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 8);
+  }
+  case 0b00'10'00'11: {
+    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 12);
+  }
+  case 0b00'10'11'00: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 4);
+  }
+  case 0b00'10'11'01: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp);
+  }
+  case 0b00'11'01'00: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
+    return _VZip(OpSize::i128Bit, OpSize::i64Bit, Src, Tmp);
+  }
+  case 0b00'11'01'11: {
+    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 4);
+  }
+  case 0b00'11'11'10: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Src, Tmp);
+  }
+  case 0b01'00'00'11: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 8);
+  }
+  case 0b01'00'10'01: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VZip(OpSize::i128Bit, OpSize::i64Bit, Tmp, Src);
+  }
+  case 0b01'00'10'11: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 8);
+  }
+  case 0b01'10'11'00: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
+  }
+  case 0b01'11'10'00: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
+    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp);
+  }
+  case 0b10'00'01'01: {
+    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 1);
+    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Dup, Src);
+  }
+  case 0b10'00'01'11: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
+    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src);
+  }
+  case 0b10'00'11'01: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src);
+  }
+  case 0b10'00'11'11: {
+    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 3);
+    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Dup, Src);
+  }
+  case 0b10'01'01'00: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VZip(OpSize::i128Bit, OpSize::i64Bit, Src, Tmp);
+  }
+  case 0b10'01'11'10: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 8);
+  }
+  case 0b10'10'11'01: {
+    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 2);
+    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Dup);
+  }
+  case 0b11'00'01'10: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 12);
+  }
+  case 0b11'00'01'11: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 12);
+  }
+  case 0b11'01'00'10: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src);
+  }
+  case 0b11'01'10'00: {
+    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
+    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp);
+  }
+  case 0b11'10'00'11: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+    return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Tmp, Src);
+  }
+  case 0b11'10'10'01: {
+    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
+    return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Tmp, Src);
+  }
   default: {
+    const auto LaneDiffMask = [Shuffle](uint8_t BasePattern) -> uint32_t {
+      uint32_t Mask = 0;
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (((Shuffle >> (2 * i)) & 0b11) != ((BasePattern >> (2 * i)) & 0b11)) {
+          Mask |= (1U << i);
+        }
+      }
+      return Mask;
+    };
+
+    // 1-op single-element insert from Src.
+    if (const uint32_t Diff = LaneDiffMask(IdentityCopy); std::has_single_bit(Diff)) {
+      const uint32_t DestIdx = std::countr_zero(Diff);
+      const uint32_t SrcIdx = (Shuffle >> (2 * DestIdx)) & 0b11;
+      return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, DestIdx, SrcIdx, Src, Src);
+    }
+
+    // 2-op: 1-op NEON base transform followed by single-element insert from Src.
+    enum class BaseOp : uint8_t {
+      Dup32,
+      Dup64,
+      Rev64,
+      Ext,
+      Zip1,
+      Zip2,
+      UnZip1,
+      UnZip2,
+      Trn1,
+      Trn2,
+    };
+    struct BaseTransform {
+      uint8_t Pattern;
+      BaseOp Kind;
+      uint8_t Param;
+    };
+    static constexpr std::array<BaseTransform, 16> BaseTransforms {{
+      {0b00'00'00'00, BaseOp::Dup32, 0},
+      {0b01'01'01'01, BaseOp::Dup32, 1},
+      {0b10'10'10'10, BaseOp::Dup32, 2},
+      {0b11'11'11'11, BaseOp::Dup32, 3},
+      {0b01'00'01'00, BaseOp::Dup64, 0},
+      {0b11'10'11'10, BaseOp::Dup64, 1},
+      {0b10'11'00'01, BaseOp::Rev64, 0},
+      {0b00'11'10'01, BaseOp::Ext, 4},
+      {0b01'00'11'10, BaseOp::Ext, 8},
+      {0b10'01'00'11, BaseOp::Ext, 12},
+      {0b01'01'00'00, BaseOp::Zip1, 0},
+      {0b11'11'10'10, BaseOp::Zip2, 0},
+      {0b10'00'10'00, BaseOp::UnZip1, 0},
+      {0b11'01'11'01, BaseOp::UnZip2, 0},
+      {0b10'10'00'00, BaseOp::Trn1, 0},
+      {0b11'11'01'01, BaseOp::Trn2, 0},
+    }};
+
+    for (const auto& BT : BaseTransforms) {
+      if (const uint32_t Diff = LaneDiffMask(BT.Pattern); std::has_single_bit(Diff)) {
+        Ref Base {};
+        switch (BT.Kind) {
+        case BaseOp::Dup32: Base = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, BT.Param); break;
+        case BaseOp::Dup64: Base = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src, BT.Param); break;
+        case BaseOp::Rev64: Base = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src); break;
+        case BaseOp::Ext: Base = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, BT.Param); break;
+        case BaseOp::Zip1: Base = _VZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
+        case BaseOp::Zip2: Base = _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
+        case BaseOp::UnZip1: Base = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
+        case BaseOp::UnZip2: Base = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
+        case BaseOp::Trn1: Base = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
+        case BaseOp::Trn2: Base = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
+        }
+        const uint32_t DestIdx = std::countr_zero(Diff);
+        const uint32_t SrcIdx = (Shuffle >> (2 * DestIdx)) & 0b11;
+        return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, DestIdx, SrcIdx, Base, Src);
+      }
+    }
+
     // PSHUFD needs to scale index by 16.
     auto LookupIndexes =
       LoadAndCacheIndexedNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD, Shuffle * 16);
@@ -4475,6 +4656,18 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
 }
 
 void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
+  if (Dest == Src) {
+    // Self-test: (~Dest) & Dest == 0 -> CF = 1 (CFInverted = true with C = 0).
+    // ZF = (Dest == 0), SF = OF = PF = AF = 0.
+    Ref Max = _VUMaxV(Size, OpSize::i16Bit, Dest);
+    Max = _VExtractToGPR(Size, OpSize::i16Bit, Max, 0);
+    HandleNZ00Write();
+    _TestNZ(OpSize::i32Bit, Max, Max);
+    CarryInvert();
+    ZeroPF_AF();
+    return;
+  }
+
   Ref Test1 = _VAnd(Size, Dest, Src);
   Ref Test2 = _VAndn(Size, Src, Dest);
 
@@ -4506,6 +4699,20 @@ void OpDispatchBuilder::PTestOp(OpcodeArgs) {
 void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref Src1, Ref Src2) {
   LOGMAN_THROW_A_FMT(ElementSize >= IR::OpSize::i8Bit && ElementSize <= IR::OpSize::i64Bit, "Invalid size");
   const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
+
+  if (Src1 == Src2) {
+    // Self-test: (~Src) & Src == 0 -> CF = 1 (CFInverted = true with C = 0).
+    // ZF = 1 iff no element sign bit is set.
+    Ref Shift = _VUShrI(SrcSize, ElementSize, Src1, ElementSizeInBits - 1);
+    Ref Max = _VUMaxV(SrcSize, OpSize::i16Bit, Shift);
+    Ref SignGPR = _VExtractToGPR(SrcSize, OpSize::i16Bit, Max, 0);
+    HandleNZ00Write();
+    _TestNZ(OpSize::i32Bit, SignGPR, SignGPR);
+    CarryInvert();
+    ZeroPF_AF();
+    return;
+  }
+
   const auto MaskConstant = uint64_t {1} << (ElementSizeInBits - 1);
 
   Ref Mask = _VDupFromGPR(SrcSize, ElementSize, Constant(MaskConstant));
@@ -4616,8 +4823,23 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
 
   // Now mask results based on IndexMask.
   if (SrcMask != SizeMask) {
-    auto InputMask = LoadAndCacheIndexedNamedVectorConstant(DstSize, NamedIndexMask, SrcMask * 16);
-    Temp = _VAnd(DstSize, Temp, InputMask);
+    if (ElementSize == OpSize::i32Bit) {
+      switch (SrcMask) {
+      case 0b0111: Temp = _VInsElement(DstSize, ElementSize, 3, 0, Temp, ZeroVec); break;
+      case 0b1011: Temp = _VInsElement(DstSize, ElementSize, 2, 0, Temp, ZeroVec); break;
+      case 0b1101: Temp = _VInsElement(DstSize, ElementSize, 1, 0, Temp, ZeroVec); break;
+      case 0b1110: Temp = _VInsElement(DstSize, ElementSize, 0, 0, Temp, ZeroVec); break;
+      case 0b0011: Temp = _VInsElement(DstSize, OpSize::i64Bit, 1, 0, Temp, ZeroVec); break;
+      case 0b1100: Temp = _VInsElement(DstSize, OpSize::i64Bit, 0, 0, Temp, ZeroVec); break;
+      default: {
+        auto InputMask = LoadAndCacheIndexedNamedVectorConstant(DstSize, NamedIndexMask, SrcMask * 16);
+        Temp = _VAnd(DstSize, Temp, InputMask);
+        break;
+      }
+      }
+    } else {
+      Temp = _VInsElement(DstSize, OpSize::i64Bit, SrcMask == 0b01 ? 1 : 0, 0, Temp, ZeroVec);
+    }
   }
 
   // Now due a float reduction

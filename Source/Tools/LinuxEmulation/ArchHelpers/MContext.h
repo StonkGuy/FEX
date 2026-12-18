@@ -191,6 +191,14 @@ static inline __uint128_t* GetArmFPRs(void* ucontext) {
   return &HostState->FPRs[0];
 }
 
+static inline void ClearArmFPCR_AFP(void* ucontext) {
+  auto MContext = GetMContext(ucontext);
+  HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
+  if (HostState->Head.Magic == FPR_MAGIC) {
+    HostState->FPCR &= ~0x7U;
+  }
+}
+
 static inline uint64_t GetArmESR(void* ucontext) {
   auto MContext = GetMContext(ucontext);
 

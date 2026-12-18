@@ -490,6 +490,11 @@ struct CpuStateFrame {
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+  // Fast-path 64-bit passthrough syscall state (null/disabled by default).
+  const int16_t* FastSyscallMap {};
+  uint64_t SUDAllowOffset {};
+  uint64_t SUDAllowLength {~0ULL};
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");

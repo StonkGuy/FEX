@@ -63,6 +63,19 @@ public:
     return nullptr;
   }
 
+  struct FastSyscallInfo {
+    const int16_t* SyscallMap {};
+    size_t SyscallMapSize {};
+    const void* const* PtraceStatePtr {};
+    uint16_t PtraceSyscallStopsOffset {};
+    uint16_t PtraceAttachedOffset {};
+    uint16_t PtraceFlushLenOffset {};
+  };
+
+  virtual FastSyscallInfo GetFastSyscallInfo() const {
+    return {};
+  }
+
   virtual void SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {}
 };
 } // namespace FEXCore::HLE

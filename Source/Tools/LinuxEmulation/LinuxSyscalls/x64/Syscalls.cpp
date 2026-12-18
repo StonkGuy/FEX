@@ -5,6 +5,7 @@ tags: LinuxSyscalls|syscalls-x86-64
 $end_info$
 */
 
+#include "LinuxSyscalls/PtraceEmu.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/SyscallsEnum.h"
@@ -15,7 +16,46 @@ namespace FEX::HLE::x64 {
 
 x64SyscallHandler::x64SyscallHandler(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator* _SignalDelegation, FEX::HLE::ThunkHandler* ThunkHandler)
   : SyscallHandler {ctx, _SignalDelegation, ThunkHandler} {
+  FastSyscallMap.fill(-1);
   RegisterSyscallHandlers();
+
+#if defined(ARCHITECTURE_arm64) && !defined(DEBUG_STRACE)
+  // Verified pure 1:1 passthrough syscalls with no FEX-side state, FD, VMA, or SMC write hooks.
+  FastSyscallMap[SYSCALL_x64_lseek] = SYSCALL_DEF(lseek);
+  FastSyscallMap[SYSCALL_x64_ioctl] = SYSCALL_DEF(ioctl);
+  FastSyscallMap[SYSCALL_x64_writev] = SYSCALL_DEF(writev);
+  FastSyscallMap[SYSCALL_x64_sched_yield] = SYSCALL_DEF(sched_yield);
+  FastSyscallMap[SYSCALL_x64_nanosleep] = SYSCALL_DEF(nanosleep);
+  FastSyscallMap[SYSCALL_x64_getpid] = SYSCALL_DEF(getpid);
+  FastSyscallMap[SYSCALL_x64_sendto] = SYSCALL_DEF(sendto);
+  FastSyscallMap[SYSCALL_x64_sendmsg] = SYSCALL_DEF(sendmsg);
+  FastSyscallMap[SYSCALL_x64_setsockopt] = SYSCALL_DEF(setsockopt);
+  FastSyscallMap[SYSCALL_x64_fsync] = SYSCALL_DEF(fsync);
+  FastSyscallMap[SYSCALL_x64_fdatasync] = SYSCALL_DEF(fdatasync);
+  FastSyscallMap[SYSCALL_x64_gettid] = SYSCALL_DEF(gettid);
+  FastSyscallMap[SYSCALL_x64_futex] = SYSCALL_DEF(futex);
+  FastSyscallMap[SYSCALL_x64_clock_nanosleep] = SYSCALL_DEF(clock_nanosleep);
+  FastSyscallMap[SYSCALL_x64_ppoll] = SYSCALL_DEF(ppoll);
+  FastSyscallMap[SYSCALL_x64_eventfd2] = SYSCALL_DEF(eventfd2);
+  if (IsHostKernelVersionAtLeast(5, 16, 0)) {
+    FastSyscallMap[SYSCALL_x64_futex_waitv] = SYSCALL_DEF(futex_waitv);
+  }
+#endif
+}
+
+FEXCore::HLE::SyscallHandler::FastSyscallInfo x64SyscallHandler::GetFastSyscallInfo() const {
+#if defined(ARCHITECTURE_arm64) && !defined(DEBUG_STRACE)
+  return {
+    .SyscallMap = FastSyscallMap.data(),
+    .SyscallMapSize = FastSyscallMap.size(),
+    .PtraceStatePtr = reinterpret_cast<const void* const*>(&FEX::HLE::PtraceEmu::CurrentState),
+    .PtraceSyscallStopsOffset = FEX::HLE::PtraceEmu::SharedStateSyscallStopsOffset,
+    .PtraceAttachedOffset = FEX::HLE::PtraceEmu::SharedStateAttachedOffset,
+    .PtraceFlushLenOffset = FEX::HLE::PtraceEmu::SharedStateFlushLenOffset,
+  };
+#else
+  return {};
+#endif
 }
 
 void x64SyscallHandler::RegisterSyscallHandlers() {

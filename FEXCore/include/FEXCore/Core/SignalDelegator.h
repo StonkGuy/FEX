@@ -61,6 +61,14 @@ struct SignalDelegatorConfig {
   uint64_t PostSyscallL1LookupEnd {};
   uint64_t DispatcherF64HelpersBegin {};
   uint64_t DispatcherF64HelpersEnd {};
+  uint64_t FastSyscallBegin {};
+  uint64_t FastSyscallEnd {};
+  uint64_t FastSyscallNZCVSpilledBegin {};
+  uint64_t FastSyscallNZCVSpilledEnd {};
+  uint64_t SlowSyscallNZCVRestoreBegin {};
+  uint64_t SlowSyscallNZCVRestoreEnd {};
+  uint64_t SlowSyscallSpillBegin {};
+  uint64_t SlowSyscallSpillEnd {};
 
   // SRA information.
   uint16_t SRAGPRCount;

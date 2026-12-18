@@ -76,6 +76,10 @@ struct SharedState {
   char ExePath[1024];                  ///< Guest path of the image the tracee is about to execve() (see RecordExecPath)
 };
 
+inline constexpr uint16_t SharedStateSyscallStopsOffset = offsetof(SharedState, SyscallStops);
+inline constexpr uint16_t SharedStateAttachedOffset = offsetof(SharedState, Attached);
+inline constexpr uint16_t SharedStateFlushLenOffset = offsetof(SharedState, FlushLen);
+
 extern SharedState* CurrentState;
 extern std::atomic<uint8_t> AnyPendingRip;
 

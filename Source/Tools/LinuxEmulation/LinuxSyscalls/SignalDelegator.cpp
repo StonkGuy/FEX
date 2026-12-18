@@ -118,7 +118,8 @@ void SignalDelegator::RegisterHostSignalHandler(int Signal, HostSignalDelegatorF
   FrontendRegisterHostSignalHandler(Signal, Required);
 }
 
-void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP) {
+void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP,
+                               bool NZCVAlreadySpilled) {
 #ifdef ARCHITECTURE_arm64
   if (RestoreRIP) {
     Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
@@ -147,8 +148,13 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
     }
   }
 
-  uint32_t EFlags =
-    CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
+  uint64_t PState = ArchHelpers::Context::GetArmPState(ucontext);
+  if (NZCVAlreadySpilled) {
+    uint32_t SavedNZCV {};
+    memcpy(&SavedNZCV, &Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_NZCV_LOC], sizeof(SavedNZCV));
+    PState = (PState & ~0xF0000000ULL) | SavedNZCV;
+  }
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), PState);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 #endif
 }
@@ -412,6 +418,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
 
   const uint64_t EntryPC = ArchHelpers::Context::GetPc(ucontext);
   const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC) || IsAddressInLiveDispatcherLoop(EntryPC);
+  const bool FromSyscallTrampoline = IsAddressInSyscallTrampoline(EntryPC);
   const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(EntryPC);
   const bool FromSingleStepDispatch =
     IsAddressInCompileSingleStepExit(EntryPC) || (FromDispatchEntry && ArchHelpers::Context::GetArmReg(ucontext, 1) != 0);
@@ -420,6 +427,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
     // and synchronous faults/traps here have live SRA registers and State.rip already holds the target guest RIP.
     SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
+  } else if (FromSyscallTrampoline) {
+    // Interrupted inside the Dispatcher syscall trampoline before all SRA registers were spilled (or inside
+    // fast-path svc #0 with InSyscallInfo == 0x0130). Spill remaining live SRA registers and preserve State.rip.
+    SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF, /*RestoreRIP=*/false,
+             IsAddressInFastSyscallNZCVSpilled(EntryPC));
+#ifdef ARCHITECTURE_arm64
+    Thread->CurrentFrame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
+#endif
   }
 
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
@@ -691,6 +706,7 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
     const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
     const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
     const bool InLiveDispatch = IsAddressInFastLookupExit(OldPC) || IsAddressInLiveDispatcherLoop(OldPC);
+    const bool InSyscallTrampoline = IsAddressInSyscallTrampoline(OldPC);
     const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(OldPC);
     const bool FromSingleStepDispatch =
       IsAddressInCompileSingleStepExit(OldPC) || (FromDispatchEntry && ArchHelpers::Context::GetArmReg(ucontext, 1) != 0);
@@ -698,10 +714,11 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
     const bool NeedSpillSRA = InJIT || InLiveDispatch || InF64Helper;
 
     if (SignalReason == SignalEvent::Pause) {
-      if (InLiveDispatch) {
+      if (InLiveDispatch || InSyscallTrampoline) {
         // Spill live SRA into Frame->State before StoreThreadState captures GuestState, preserving
-        // Frame->State.rip (Dispatcher already holds the target guest RIP).
-        SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
+        // Frame->State.rip and any registers already spilled per InSyscallInfo (e.g. 0x0130).
+        SpillSRA(Thread, ucontext, InSyscallTrampoline ? (Frame->InSyscallInfo & 0xFFFF) : 0, /*RestoreRIP=*/false,
+                 IsAddressInFastSyscallNZCVSpilled(OldPC));
 #ifdef ARCHITECTURE_arm64
         Frame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
 #endif
@@ -710,9 +727,18 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
       if (InLiveDispatch) {
         ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
       }
+      if (InSyscallTrampoline && Frame->InSyscallInfo != 0) {
+        ContextBackup->InSyscallInfo = Frame->InSyscallInfo;
+      }
       if (FromSingleStepDispatch) {
         ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST;
       }
+#ifdef ARCHITECTURE_arm64
+      if (!NeedSpillSRA && InSyscallTrampoline) {
+        // Skipping ThreadPauseHandlerAddressSpillSRA skips SpillStaticRegs; clear AFP bits after StoreThreadState.
+        ArchHelpers::Context::ClearArmFPCR_AFP(ucontext);
+      }
+#endif
       ArchHelpers::Context::SetPc(ucontext,
                                   NeedSpillSRA ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
       ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
@@ -720,7 +746,19 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
       return true;
     }
 
-    // SignalEvent::Stop: abandon execution safely to the dispatcher stop handler.
+    // SignalEvent::Stop: spill remaining live SRA (if in trampoline) and clear AFP before jumping to stop handler.
+    if (InLiveDispatch || InSyscallTrampoline) {
+      SpillSRA(Thread, ucontext, InSyscallTrampoline ? (Frame->InSyscallInfo & 0xFFFF) : 0, /*RestoreRIP=*/false,
+               IsAddressInFastSyscallNZCVSpilled(OldPC));
+#ifdef ARCHITECTURE_arm64
+      Frame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
+#endif
+    }
+#ifdef ARCHITECTURE_arm64
+    if (!NeedSpillSRA && InSyscallTrampoline) {
+      ArchHelpers::Context::ClearArmFPCR_AFP(ucontext);
+    }
+#endif
     ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));

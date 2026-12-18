@@ -1044,6 +1044,8 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
 
     // Syscall User Dispatch is not inherited by a forked child.
     FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(LiveThread)->SyscallUserDispatch = {};
+    LiveThread->CurrentFrame->SUDAllowOffset = 0;
+    LiveThread->CurrentFrame->SUDAllowLength = ~0ULL;
 
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
