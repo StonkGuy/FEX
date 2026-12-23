@@ -2555,8 +2555,6 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
     }
     }
   } else {
-    // Load the address to the memory location
-    Ref Dest = MakeSegmentAddress(Op, Op->Dest);
     // Get the bit selection from the src
     auto BitSelect = Src.Bfe(0, 3);
 
@@ -2566,7 +2564,14 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
 
     // Get the address offset by shifting out the size of the op (To shift out the bit selection)
     // Then use that to index in to the memory location by size of op
-    AddressMode Address = {.Base = Dest, .Index = Src.Ref(), .AddrSize = OpSize::i64Bit};
+    // With the address size prefix, the sum is truncated before the segment base is added.
+    const bool HasAddressSize = (Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0;
+    AddressMode Address = {
+      .Segment = GetSegment(Op->Flags),
+      .Base = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false}),
+      .Index = Src.Ref(),
+      .AddrSize = HasAddressSize ? GetAddressSize(Op->Flags) : OpSize::i64Bit,
+    };
 
     switch (Action) {
     case BTAction::BTNone: {
@@ -3044,10 +3049,13 @@ void OpDispatchBuilder::AADOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::XLATOp(OpcodeArgs) {
-  Ref Src = MakeSegmentAddress(X86State::REG_RBX, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
-  Ref Offset = LoadGPRRegister(X86State::REG_RAX, OpSize::i8Bit);
-
-  AddressMode A = {.Base = Src, .Index = Offset, .AddrSize = OpSize::i64Bit};
+  // With the address size prefix, the sum of both registers is truncated before the segment base is added.
+  AddressMode A = {
+    .Segment = GetSegment(Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX),
+    .Base = LoadGPRRegister(X86State::REG_RBX),
+    .Index = LoadGPRRegister(X86State::REG_RAX, OpSize::i8Bit),
+    .AddrSize = GetAddressSize(Op->Flags),
+  };
   auto Res = _LoadMemGPRAutoTSO(OpSize::i8Bit, A, OpSize::i8Bit);
 
   StoreGPRRegister(X86State::REG_RAX, Res, OpSize::i8Bit);
@@ -3114,7 +3122,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SGDTOp(OpcodeArgs) {
-  auto DestAddress = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+  auto DestAddress = MakeSegmentAddress(Op, Op->Dest);
 
   // Store an emulated value in the format of:
   // uint16_t Limit;
@@ -3137,7 +3145,7 @@ void OpDispatchBuilder::SGDTOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SIDTOp(OpcodeArgs) {
-  auto DestAddress = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+  auto DestAddress = MakeSegmentAddress(Op, Op->Dest);
 
   // See SGDTOp, matches Linux in reported values
   uint64_t IDTAddress = 0xFFFFFE0000000000ULL;
@@ -3423,17 +3431,21 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
     StoreGPRRegister(X86State::REG_RDI, Result_Dst);
     StoreGPRRegister(X86State::REG_RSI, Result_Src);
   } else {
-    Ref RSI = AppendSegmentOffset(LoadGPRRegister(X86State::REG_RSI, AddrSize), Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
-    Ref RDI = AppendSegmentOffset(LoadGPRRegister(X86State::REG_RDI, AddrSize), 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+    Ref RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
+    Ref RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+
+    // The segment bases are only a part of the addresses, and not of what gets written back.
+    Ref SrcAddr = AppendSegmentOffset(RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+    Ref DstAddr = AppendSegmentOffset(RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
 
     if (CTX->IsMemcpyAtomicTSOEnabled()) {
-      auto Src = _LoadMemGPRAutoTSO(Size, RSI, Size);
+      auto Src = _LoadMemGPRAutoTSO(Size, SrcAddr, Size);
 
       // Store to memory where RDI points
-      _StoreMemGPRAutoTSO(Size, RDI, Src, Size);
+      _StoreMemGPRAutoTSO(Size, DstAddr, Src, Size);
     } else {
-      auto Src = _LoadMem(RegClass::GPR, Size, RSI, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
-      _StoreMem(RegClass::GPR, Size, Src, RDI, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      auto Src = _LoadMem(RegClass::GPR, Size, SrcAddr, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      _StoreMem(RegClass::GPR, Size, Src, DstAddr, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
     }
 
     RSI = OffsetByDir(RSI, IR::OpSizeToSize(Size));
@@ -3600,7 +3612,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
 
   if (!Repeat) {
     Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
-    Ref Dest_RSI = AppendSegmentOffset(Src_RSI, 0, X86Tables::DecodeFlags::FLAG_DS_PREFIX, true);
+    Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
 
     auto Src = _LoadMemGPRAutoTSO(Size, Dest_RSI, Size);
 
@@ -3618,7 +3630,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
     // Calculate flags early. because end of block
     CalculateDeferredFlags();
 
-    ForeachDirection([this, Size, AddrSize](int32_t PtrDir) {
+    ForeachDirection([this, Op, Size, AddrSize](int32_t PtrDir) {
       // XXX: Theoretically LODS could be optimized to
       // RSI += {-}(RCX * Size)
       // RAX = [RSI - Size]
@@ -3647,7 +3659,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
       // Working loop
       {
         Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
-        Ref Dest_RSI = AppendSegmentOffset(Src_RSI, 0, X86Tables::DecodeFlags::FLAG_DS_PREFIX, true);
+        Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
 
         auto Src = _LoadMemGPRAutoTSO(Size, Dest_RSI, Size);
 
@@ -5324,7 +5336,7 @@ void OpDispatchBuilder::CLZeroOp(OpcodeArgs) {
     UnimplementedOp(Op);
     return;
   }
-  _CacheLineZero(LoadGPRRegister(X86State::REG_RAX));
+  _CacheLineZero(MakeSegmentAddress(X86State::REG_RAX, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX));
 }
 
 void OpDispatchBuilder::Prefetch(OpcodeArgs, bool ForStore, bool Stream, uint8_t Level) {
