@@ -20,7 +20,7 @@ struct CloneArgs {
 constexpr int CHILD_STATUS = 7;
 
 long Clone(uint64_t Flags, int* PidFD) {
-  const long Result = ::syscall(SYS_clone, Flags | CLONE_PIDFD | SIGCHLD, nullptr, PidFD, nullptr, nullptr);
+  const long Result = ::syscall(SYS_clone, static_cast<long>(Flags | CLONE_PIDFD | SIGCHLD), nullptr, PidFD, nullptr, nullptr);
   if (Result == 0) {
     _exit(CHILD_STATUS);
   }
