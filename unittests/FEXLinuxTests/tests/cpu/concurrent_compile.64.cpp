@@ -26,7 +26,9 @@ extern "C" {
 extern const uint8_t concurrent_compile_functions[];
 extern const uint8_t concurrent_compile_functions_end[];
 }
+// clang forgets -masm=intel inside .rept, so name the syntax.
 __asm__(R"(
+.intel_syntax noprefix
 .text
 .balign 4096
 concurrent_compile_functions:
