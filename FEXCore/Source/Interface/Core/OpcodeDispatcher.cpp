@@ -1429,9 +1429,6 @@ void OpDispatchBuilder::MOVOffsetOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::CPUIDOp(OpcodeArgs) {
-  Ref Src = LoadGPRRegister(X86State::REG_RAX);
-  Ref Leaf = LoadGPRRegister(X86State::REG_RCX);
-
   // ARCH_SET_CPUID(0) makes a real kernel (with CPUID faulting) raise #GP on CPUID from this thread; #GP in
   // user mode is delivered as SIGSEGV with si_code SI_KERNEL (arch/x86/kernel/traps.c, force_sig). Emit that
   // fault in the frontend when the per-thread flag is set, instead of executing CPUID transparently.
@@ -1463,6 +1460,10 @@ void OpDispatchBuilder::CPUIDOp(OpcodeArgs) {
     SetCurrentCodeBlock(ContinueBlock);
     StartNewBlock();
   }
+
+  // Loaded behind the branch above: the register allocator works per block, a value must not live across one.
+  Ref Src = LoadGPRRegister(X86State::REG_RAX);
+  Ref Leaf = LoadGPRRegister(X86State::REG_RCX);
 
   Ref RAX = _AllocateGPR(false);
   Ref RBX = _AllocateGPR(false);

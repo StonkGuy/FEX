@@ -338,7 +338,8 @@ namespace DiskCache {
   // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
   // Revision 6: optimize SHUFOpImpl same-source shuffles + SVE256 128-bit identity truncation and expand 32-bit KillMove ops.
   // Revision 7: fast-path syscall trampoline, PTEST/VTESTP self-test, DPPS 2D/3D zero-mask, 4-byte shuffles, and SyscallOp flags.
-  static constexpr uint16_t FormatVersion = 0x8000 | (7 << 8) | 43;
+  // Revision 8: load CPUID's inputs behind the CPUID faulting branch (EnableCPUIDFaulting only).
+  static constexpr uint16_t FormatVersion = 0x8000 | (8 << 8) | 43;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 
