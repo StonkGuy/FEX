@@ -1004,8 +1004,10 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
         CheckForElfFile = true;
 #endif
+        // A mapping may be longer than its file: reading a page past the end raises SIGBUS.
+        const std::span HeaderData {reinterpret_cast<std::byte*>(addr), std::min<size_t>(length, buf.st_size)};
         if (CheckForElfFile) {
-          auto ELFResult = ReadELFHeaders(fd, std::span {reinterpret_cast<std::byte*>(addr), length});
+          auto ELFResult = ReadELFHeaders(fd, HeaderData);
           Resource->ProgramHeaders = std::move(ELFResult.ProgramHeaders);
           Resource->MappedFile->Relocations = std::move(ELFResult.Relocations);
           Resource->RequiresDelayedCacheLoad = ELFResult.HasCodeRelocations;
@@ -1041,7 +1043,7 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
           LOGMAN_THROW_A_FMT(Resource->ProgramHeaders.empty() || offset == 0, "Expected file offset 0 for the first mapping of an ELF "
                                                                               "file");
         } else if (CheckForElfFileDiskCache) {
-          auto ELFResult = ReadELFHeaders(fd, std::span {reinterpret_cast<std::byte*>(addr), length});
+          auto ELFResult = ReadELFHeaders(fd, HeaderData);
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
         } else {
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename);
