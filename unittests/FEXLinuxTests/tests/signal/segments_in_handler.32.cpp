@@ -20,7 +20,7 @@ static Segments InHandler;
 
 static void Handler(int) {
   Segments S;
-  __asm volatile("mov %%ds, %0; mov %%es, %1; mov %%fs, %2; mov %%es:(%4), %3; push %%ss; pop %%es"
+  __asm volatile("mov %0, ds; mov %1, es; mov %2, fs; mov %3, dword ptr es:[%4]; push ss; pop es"
                  : "=&r"(S.DS), "=&r"(S.ES), "=&r"(S.FS), "=&r"(S.Value)
                  : "r"(&Values[0]));
   InHandler = S;
@@ -43,7 +43,7 @@ TEST_CASE("Signals: DS and ES in a handler") {
   const uint32_t DS = CreateSegment(0);
   const uint32_t ES = CreateSegment(sizeof(Values[0]));
   uint32_t Flat {};
-  __asm volatile("mov %%ss, %0" : "=r"(Flat));
+  __asm volatile("mov %0, ss" : "=r"(Flat));
 
   // With and without SA_SIGINFO, the frame is a different one.
   for (const int Flags : {0, SA_SIGINFO}) {
@@ -55,9 +55,9 @@ TEST_CASE("Signals: DS and ES in a handler") {
     InHandler = {};
     Segments After {};
     uint32_t Out[2];
-    __asm volatile("push %%fs; mov %[ds], %%ds; mov %[es], %%es; mov %[es], %%fs; int3;"
-                   "mov %%ds, %[ds]; mov %%es, %[es]; mov %%fs, %0; mov %%es:(%4), %1;"
-                   "push %%ss; pop %%ds; push %%ss; pop %%es; pop %%fs"
+    __asm volatile("push fs; mov ds, %[ds]; mov es, %[es]; mov fs, %[es]; int3;"
+                   "mov %[ds], ds; mov %[es], es; mov %0, fs; mov %1, dword ptr es:[%4];"
+                   "push ss; pop ds; push ss; pop es; pop fs"
                    : "=&r"(Out[0]), "=&r"(Out[1]), [ds] "=&r"(After.DS), [es] "=&r"(After.ES)
                    : "r"(&Values[0]), "2"(DS), "3"(ES)
                    : "memory");
