@@ -25,6 +25,7 @@ $end_info$
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -486,7 +487,12 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   ++Thread->CurrentFrame->SignalHandlerRefCounter;
 
   uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
-  const bool WasInJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
+  // A block raising a guest SIGILL/SIGTRAP/SIGSEGV branches to a dispatcher stub that spills the static registers and then traps.
+  // Until that spill ends the frame holds the registers of the last spill (an earlier signal's return, say) and the live ones are
+  // still in the host registers, as in JIT code: take them from there. The block has stored the RIP already.
+  const bool InGuestSignalSpill = std::ranges::any_of(
+    Config.GuestSignalSpillRanges, [OldPC](const auto& Range) { return OldPC >= Range[0] && OldPC < Range[1]; });
+  const bool WasInJIT = InGuestSignalSpill || CTX->IsAddressInCodeBuffer(Thread, OldPC);
 
   // Spill the SRA regardless of signal handler type
   // We are going to be returning to the top of the dispatcher which will fill again
@@ -507,7 +513,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
 #endif
 
     // We are in jit, SRA must be spilled
-    SpillSRA(Thread, ucontext, IgnoreMask);
+    SpillSRA(Thread, ucontext, IgnoreMask, /*RestoreRIP=*/!InGuestSignalSpill);
 
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
 
