@@ -121,6 +121,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
     ExecutableRangeBase = RangeInfo.Base;
     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
     ExecutableRangeWritable = RangeInfo.Writable;
+    InstInWritableRange |= RangeInfo.Writable;
 
     if (RangeInfo.Size == 0) {
       // Return the number of bytes that couldn't be decoded.
@@ -224,7 +225,8 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
 
   uint64_t Res = 0;
   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
-  LastFieldReadOffset = (uint8_t)InstructionSize;
+  const uint8_t FieldOffset = InstructionSize;
+  LastFieldReadOffset = FieldOffset;
   LastFieldReadSize = Size;
   int32_t ReadableSize {};
   if (InstructionSize + Size > MAX_INST_SIZE) [[unlikely]] {
@@ -279,6 +281,15 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
 #else
   SkipBytes(std::abs(ReadableSize));
 #endif
+
+  // WritableCodeUnchanged compares Instruction with the guest's memory, so it gets the bytes this read took. A field that
+  // wasn't read, or that ends past the length limit, ends what is compared. All of Res is stored: the bytes past the field
+  // are zero, as they were, until a later read stores them.
+  if (ReadableSize == Size && FieldOffset + Size <= MAX_INST_SIZE) [[likely]] {
+    std::memcpy(&Instruction[FieldOffset], &Res, sizeof(Res));
+  } else {
+    UnfetchedOffset = std::min(UnfetchedOffset, FieldOffset);
+  }
 
   if (Relocations) {
     uint32_t SectionOffset = static_cast<uint32_t>(Address - SectionMinAddress);
@@ -773,6 +784,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
   } else {
     // All real x86 instructions have byte sizes that are 8-bytes or less.
     // Thunk instruction has an additional 32-byte SHA256 payload that needs to be accounted for.
+    UnfetchedOffset = std::min(UnfetchedOffset, InstructionSize);
     InstructionSize += Bytes;
     Bytes = 0;
   }
@@ -965,6 +977,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
 
 Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   InstructionSize = 0;
+  UnfetchedOffset = MAX_INST_SIZE;
   LastEscapePrefix = 0;
   Instruction.fill(0);
 
@@ -1747,7 +1760,15 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       }
 
       LastFieldReadSize = 0;
+      // The bytes can come from the fetch buffer, which is in the range that was looked up last.
+      InstInWritableRange = ExecutableRangeWritable;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+      if (InstInWritableRange) {
+        auto& Inst = WritableInsts.emplace_back();
+        Inst.Address = InstStream.AdjustedInstStream;
+        Inst.Size = std::min(InstructionSize, UnfetchedOffset);
+        std::copy_n(Instruction.begin(), Inst.Bytes.size(), Inst.Bytes.begin());
+      }
       if (HitBadRelocation) {
         BlockInfo.TotalInstructionCount = 0;
         BlockInfo.Blocks = {*BlockIt};
@@ -1884,6 +1905,13 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   }
 }
 
+bool Decoder::WritableCodeUnchanged() const {
+  return std::ranges::all_of(WritableInsts, [](const WritableInst& Inst) {
+    uint8_t Live[MAX_INST_SIZE];
+    return FEXCore::Utils::FaultSafeRead::Copy(Live, Inst.Address, Inst.Size) && std::memcmp(Live, Inst.Bytes.data(), Inst.Size) == 0;
+  });
+}
+
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   BlockInfo.TotalInstructionCount = 0;
@@ -1934,6 +1962,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
 
   BlockInfo.CodePages = {CurrentCodePage};
+  WritableInsts.clear();
 
   EntryBlock = true;
   FinalInstruction = false;
