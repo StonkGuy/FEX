@@ -51,10 +51,12 @@ enum { GREGS_OFF = 40, R12 = 4, R13 = 5, R14 = 6, R15 = 7, RIP = 16 };
 static unsigned char stack[65536] __attribute__((aligned(16)));
 static volatile u32 tid;
 static volatile u64 stop, bad_ill, bad_usr1, bad_loop, faults, signals;
+__attribute__((used)) volatile u64 current; // the loop's counter, written before the ud2
 extern char loop_begin[], loop_end[];
 
-// r12 is the counter; the others follow it in one instruction each, before the ud2.
-static int consistent(const i64* gregs) { return gregs[R13] == ~gregs[R12] && gregs[R14] == gregs[R12] + 7 && gregs[R15] == gregs[R12] * 8; }
+// r12 is the counter; the others follow it in one instruction each, before the ud2. Registers of an earlier iteration belong
+// together too, so the counter is compared with memory.
+static int consistent(const i64* gregs) { return gregs[R12] == (i64)current && gregs[R13] == ~gregs[R12] && gregs[R14] == gregs[R12] + 7 && gregs[R15] == gregs[R12] * 8; }
 static void on_ill(int sig, void* info, char* ucontext) {
   i64* gregs = (i64*)(ucontext + GREGS_OFF);
   ++faults;
@@ -72,7 +74,9 @@ __attribute__((used)) static void thread_main(void) {
   u64 bad = 0;
   __asm__ volatile("xor %%r12d, %%r12d\n"
                    "1: inc %%r12\n mov %%r12, %%r13\n not %%r13\n lea 7(%%r12), %%r14\n lea (,%%r12,8), %%r15\n"
+                   " mov %%r12, current(%%rip)\n"
                    "loop_begin: ud2\nloop_end:\n"
+                   " cmp %%r12, current(%%rip)\n jne 2f\n"
                    " mov %%r12, %%rax\n not %%rax\n cmp %%rax, %%r13\n jne 2f\n"
                    " lea 7(%%r12), %%rax\n cmp %%rax, %%r14\n jne 2f\n"
                    " lea (,%%r12,8), %%rax\n cmp %%rax, %%r15\n je 3f\n"
