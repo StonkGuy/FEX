@@ -997,6 +997,25 @@ namespace DiskCache {
       }
     }
 
+    if (RangeInfo.Writable) {
+      // A guest write since the hash was taken took no fault, so nothing would invalidate the block. Trap the pages, then make sure
+      // that the code is still what was looked up. The relocations below read their fields from it too.
+      CTX->TrapCodePages(Thread, HitData.GuestPagesStorage);
+      XXH3_state_t HashState;
+      XXH3_128bits_reset(&HashState);
+      auto Update = [&](const uint8_t* Bytes, uint64_t Size) {
+        XXH3_128bits_update(&HashState, Bytes, Size);
+      };
+      for (size_t i = 0; i + 1 < GuestExtents.size(); i += 2) {
+        if (!HashGuestMemory(Update, GuestRIP + GuestExtents[i], GuestExtents[i + 1])) {
+          return false;
+        }
+      }
+      if (!XXH128_isEqual(XXH3_128bits_digest(&HashState), SnapGuestHash)) {
+        return false;
+      }
+    }
+
     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
     uint32_t EntrySizeWithoutGuestCode = SnapSize - SnapGuestSize;
     HitData.Blob.resize(EntrySizeWithoutGuestCode);

@@ -8,7 +8,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 34859
+    "BinaryCacheVersion": 35115
   },
   "Instructions": {
     "movmskps eax, xmm0": {

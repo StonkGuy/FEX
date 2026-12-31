@@ -41,6 +41,9 @@ munmap-4g           munmap_4g_test              PASS -
 smc-hot-page        smc_hot_page_test           PASS -
 smc-hot-page        smc_hot_page_test           FAIL FEX_SMCHOTPAGEFAULTS=0
 smc-kernel-write    smc_kernel_write_test       PASS -
+smc-link-race       smc_link_race_test          PASS -
+signal-exit         signal_exit_test            PASS -
+signal-fault        signal_fault_test           PASS -
 ptrace-dregs        ptrace_dregs_test           PASS -
 ptrace-regsets      ptrace_regsets_test         PASS -
 ptrace-sigbus       ptrace_sigbus_test          PASS -
@@ -58,6 +61,7 @@ priv-gp             priv_gp_test                PASS -
 decode-race         decode_race_test            PASS -
 fork-diskcache      fork_diskcache_test         PASS FEX_DISKCACHE=1
 mmap-empty-file     mmap_empty_file_test        PASS FEX_DISKCACHE=1
+cas16-split         cas16_split_test            PASS -
 syscall-efault      syscall_efault_test         PASS FEX_NEEDSSECCOMP=1
 sigreturn-syscallinfo sigreturn_syscallinfo_test PASS -
 sigsys-redirect     sigsys_redirect_test        PASS FEX_NEEDSSECCOMP=1

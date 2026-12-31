@@ -440,7 +440,13 @@ public:
   static FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR uintptr_t
   LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
+  // One attempt of CompileBlock, with the code invalidation mutex held. With CheckWritableCode, it has no result if the guest
+  // wrote to the code while it was compiled.
+  std::optional<uintptr_t>
+  TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // Has the frontend trap guest writes to those of the pages that hold no code yet.
+  void TrapCodePages(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> Pages);
 
   FEXCore::JITSymbols Symbols;
 

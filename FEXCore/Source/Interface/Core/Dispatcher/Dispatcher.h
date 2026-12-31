@@ -90,6 +90,7 @@ private:
   uint64_t GuestSignal_SIGTRAP {};
   uint64_t GuestSignal_SIGSEGV {};
   uint64_t GuestSignal_SynchronousFault {};
+  std::array<std::array<uint64_t, 2>, 3> GuestSignalSpillRanges {};
   uint64_t FastLookupInterruptFaultAddress {};
   uint64_t FastLookupInterruptFaultEnd {};
   uint64_t FastLookupMissBranchAddress {};

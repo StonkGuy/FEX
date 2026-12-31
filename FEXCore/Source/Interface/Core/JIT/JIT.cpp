@@ -570,6 +570,13 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
       return HostCode;
     }
     lk_inval.emplace(AcquireInvalLock());
+
+    // The mutex was free since the block was compiled, so another thread may have invalidated it. The lookup cache no longer knows
+    // the block then, and no later invalidation would sever a link to it. This thread can still enter the code, as if it had got there
+    // before the write, but it must not leave a link behind.
+    if (Thread->LookupCache->FindBlock(Thread, GuestRip) != HostCode) {
+      return HostCode;
+    }
   }
 
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.

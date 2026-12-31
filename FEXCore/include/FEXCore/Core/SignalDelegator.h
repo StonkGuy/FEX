@@ -46,6 +46,10 @@ struct SignalDelegatorConfig {
   uint64_t ThreadStopHandlerAddressSpillSRA;
   uint64_t ThreadStopHandlerAddress {};
 
+  // Where the guest signal stubs (SIGILL, SIGTRAP, SIGSEGV) spill the static registers before they trap: [begin, end) each. Until a
+  // stub's spill ends, the guest registers are in the host registers, as in JIT code.
+  std::array<std::array<uint64_t, 2>, 3> GuestSignalSpillRanges {};
+
   // Inclusive start (l_Done) and exclusive end (after trailing br(TMP1)) of Dispatcher's fast L3 lookup exit,
   // plus the miss-path branch back to l_Done, where all SRA registers remain live.
   uint64_t FastLookupInterruptFaultAddress {};

@@ -656,7 +656,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || SyscallHandler->IsSMCHotPage(InstAddress)) {
+        // A decode error, a fetch fault at the first byte and an instruction past the 15-byte length limit have InstSize 0,
+        // as the length isn't known, which leaves no range to validate. A partial fetch fault keeps the bytes it could read.
+        if (DecodedInfo->InstSize &&
+            (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || SyscallHandler->IsSMCHotPage(InstAddress))) {
           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
@@ -905,6 +908,31 @@ static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* Syscal
   SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
 }
 
+void ContextImpl::TrapCodePages(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> Pages) {
+  auto* Cache = Thread->LookupCache.get();
+  SmallInlineVector<uint64_t, 8> UnregisteredPages;
+  bool AnyMayBeRegistered = false;
+  for (auto CodePage : Pages) {
+    if (Cache->HasProtectedCodePage(CodePage)) {
+      AnyMayBeRegistered = true;
+      break;
+    }
+  }
+  if (AnyMayBeRegistered) {
+    auto rlk = Cache->AcquireReadLock();
+    for (auto CodePage : Pages) {
+      if (!Cache->HasBlockExecutableRange(CodePage, rlk)) {
+        UnregisteredPages.push_back(CodePage);
+      }
+    }
+  } else {
+    for (auto CodePage : Pages) {
+      UnregisteredPages.push_back(CodePage);
+    }
+  }
+  MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+}
+
 namespace {
 enum LookupColdFlags : uint32_t {
   COLD_WAKE_INVAL = 1U << 0,
@@ -1109,30 +1137,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return HostCode;
   }
 
-  auto CollectUnregisteredPages = [](LookupCache* Cache, const auto& Pages) {
-    SmallInlineVector<uint64_t, 8> UnregisteredPages;
-    bool AnyMayBeRegistered = false;
-    for (auto CodePage : Pages) {
-      if (Cache->HasProtectedCodePage(CodePage)) {
-        AnyMayBeRegistered = true;
-        break;
-      }
+  // An attempt fails when the guest wrote to its code while it ran, and leaves the pages of that code trapped for writes. The
+  // mutex stays held, so no write fault can make them writable again before the next attempt has read them, and that one only
+  // fails for code on other pages or for a page a guest syscall made writable meanwhile. The last attempt isn't checked: where
+  // the frontend traps nothing, a guest that keeps writing would fail every one.
+  static constexpr int MaxAttempts = 4;
+  for (int Attempt = 1;; ++Attempt) {
+    if (const auto HostCode = TryCompileBlock(Thread, GuestRIP, MaxInst, Attempt < MaxAttempts)) {
+      return *HostCode;
     }
-    if (AnyMayBeRegistered) {
-      auto rlk = Cache->AcquireReadLock();
-      for (auto CodePage : Pages) {
-        if (!Cache->HasBlockExecutableRange(CodePage, rlk)) {
-          UnregisteredPages.push_back(CodePage);
-        }
-      }
-    } else {
-      for (auto CodePage : Pages) {
-        UnregisteredPages.push_back(CodePage);
-      }
-    }
-    return UnregisteredPages;
-  };
+  }
+}
 
+std::optional<uintptr_t>
+ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode) {
   auto [RangeInfo, Region] = (DiskCache.IsReadingDiskCache() || CodeMapWriter) ?
                                SyscallHandler->QueryExecutableRangeAndFileSection(Thread, GuestRIP) :
                                HLE::ExecutableRangeAndSection {};
@@ -1147,11 +1165,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     if (DiskCacheHit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
       if (LoadedCode.BlockBegin) {
-        // Phase 1: Collect unregistered pages (skipping read lock when bloom guarantees none are registered),
-        // then protect outside lock before publishing.
-        auto UnregisteredPages = CollectUnregisteredPages(Thread->LookupCache.get(), Hit.GuestPages);
-        // Protect before publishing, see the comment at the JIT path below.
-        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+        // Phase 1: Protect before publishing, see the comment at the JIT path below. Lookup did it for writable code already.
+        if (!RangeInfo.Writable) {
+          TrapCodePages(Thread, Hit.GuestPages);
+        }
 
         LOGMAN_THROW_A_FMT(Hit.EntryPointRIPs.size() == Hit.EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
@@ -1263,8 +1280,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     // CodeInvalidationMutex exclusively.
     CodePages.assign_range(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
 
-    auto UnregisteredPages = CollectUnregisteredPages(Thread->LookupCache.get(), BlockInfo->CodePages);
-    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+    TrapCodePages(Thread, CodePages.span());
+
+    // The frontend only traps writes to a page from here on. A write that got in after the decoder read the page took no fault,
+    // so nothing invalidates a block compiled from the bytes before it: check that the decoder's bytes are still there. A later
+    // write faults and waits for this compile before it invalidates the page.
+    if (CheckWritableCode && !Thread->FrontendDecoder->WritableCodeUnchanged()) {
+      // A page that held code already wasn't trapped above, and a guest syscall may have made it writable again, which
+      // invalidates it only after this compile. So trap them all for the next attempt.
+      for (auto CodePage : BlockInfo->CodePages) {
+        SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+      }
+      if (!CodeCache.IsGeneratingCache) {
+        Thread->CPUBackend->ClearRelocations();
+      }
+      Thread->FrontendDecoder->ValidateDisownedOrFree();
+      Thread->OpDispatcher->ValidateDisownedOrFree();
+      return std::nullopt;
+    }
   }
 
   // Phase 2: Disk Cache / CodeMap outside LookupCache lock
